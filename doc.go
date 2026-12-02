@@ -44,7 +44,9 @@
 // service build it once. A dependency cycle is reported with [ErrCycle], both
 // when a resolution chain revisits a service and when chains resolving
 // concurrently would wait for each other's services: a chain checks for such
-// a cycle before it waits, instead of deadlocking.
+// a cycle before it waits, instead of deadlocking. A provider may resolve its
+// dependencies on several goroutines with the Container it received, as long
+// as they finish before the provider returns.
 //
 // The package is inspired by samber/do and uber-go/dig.
 package ioc

@@ -42,12 +42,13 @@ type shutdowner interface {
 
 // Container holds services and builds them lazily. Create it with New. A
 // provider receives a *Container to resolve its own dependencies; that value
-// tracks the resolution path for cycle detection and must not be kept after
-// the provider returns.
+// tracks the resolution path for cycle detection. The provider may use it
+// from several goroutines, for example to resolve independent dependencies
+// in parallel, but every such use must end before the provider returns.
 type Container struct {
 	reg   *registry
 	path  []string // names being built on this resolution chain
-	chain *chain   // nil until the chain builds or waits for a service
+	frame *frame   // the service this Container's provider builds, nil at the root
 }
 
 type registry struct {
@@ -62,14 +63,28 @@ type service struct {
 	build   func(*Container) (any, error)
 	isBuilt bool
 	value   any
-	owner   *chain // the chain building the service, protected by registry.mu
+	owner   *frame // the build in progress, protected by registry.mu
 }
 
-// chain is one resolution chain: a root Resolve call and the providers it
-// runs. Chains that resolve concurrently can wait for services that other
-// chains are building; the registry keeps these waits acyclic.
-type chain struct {
-	waitingFor *service // protected by registry.mu
+// frame is one service being built: its provider and the goroutines that
+// provider resolves with. A frame cannot finish before its descendants,
+// which build the services it resolves, so a wait by any of them is a wait
+// of the frame too. The registry uses these waits to refuse a wait that
+// would close a cycle.
+type frame struct {
+	parent *frame
+	waits  map[*service]int // services waited for in this frame or below it, protected by registry.mu
+}
+
+// contains reports whether f is d or one of its ancestors, so that d cannot
+// finish before f does.
+func (f *frame) contains(d *frame) bool {
+	for ; d != nil; d = d.parent {
+		if d == f {
+			return true
+		}
+	}
+	return false
 }
 
 // New returns an empty Container.
@@ -109,52 +124,68 @@ func (r *registry) add(name string, s *service) {
 	r.services[name] = s
 }
 
-// wait records that ch is about to wait for the lock of s. If the chain
-// building s is itself waiting, directly or through other chains, for a
-// service that ch is building, the chains would wait for each other forever;
-// wait reports that cycle as ErrCycle instead. path is the resolution path of
-// ch.
-func (r *registry) wait(ch *chain, s *service, path []string) error {
+// wait records that frame f is about to wait for the lock of s. If the build
+// holding s needs, directly or through the builds it waits for, a frame that
+// cannot finish before f, the builds would wait for each other forever; wait
+// reports that cycle as ErrCycle instead. path is the resolution path of f.
+func (r *registry) wait(f *frame, s *service, path []string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.waitsFor(s, ch) {
+	if route, ok := r.cycle(f, s, make(map[*service]bool)); ok {
 		names := append(slices.Clip(path), s.name)
-		for owner := s.owner; owner != ch; owner = owner.waitingFor.owner {
-			names = append(names, owner.waitingFor.name)
+		for _, t := range route {
+			names = append(names, t.name)
 		}
 		return fmt.Errorf("%w: %s", ErrCycle, strings.Join(names, " -> "))
 	}
-	ch.waitingFor = s
+	for a := f; a != nil; a = a.parent {
+		if a.waits == nil {
+			a.waits = make(map[*service]int)
+		}
+		a.waits[s]++
+	}
 	return nil
 }
 
-// waitsFor reports whether the chain building s is ch, or waits for it
-// through the chains building the services it waits for. Every wait goes
-// through wait, which refuses to close a cycle, so the walk ends; it is
-// bounded by the number of services all the same. r.mu must be held.
-func (r *registry) waitsFor(s *service, ch *chain) bool {
-	owner := s.owner
-	for range len(r.services) + 1 {
-		switch {
-		case owner == ch:
-			return true
-		case owner == nil || owner.waitingFor == nil:
-			return false
-		}
-		owner = owner.waitingFor.owner
+// cycle reports whether waiting for s would make f wait for itself: the
+// build holding s is f or an ancestor of f, or it waits for a service whose
+// build does, and so on. The route lists the services waited for after s.
+// Every wait goes through wait, which refuses to close a cycle, and seen
+// bounds the walk all the same. r.mu must be held.
+func (r *registry) cycle(f *frame, s *service, seen map[*service]bool) ([]*service, bool) {
+	h := s.owner
+	if h == nil || seen[s] {
+		return nil, false
 	}
-	return false
+	seen[s] = true
+	if h.contains(f) {
+		return nil, true
+	}
+	for t := range h.waits {
+		if route, ok := r.cycle(f, t, seen); ok {
+			return append([]*service{t}, route...), true
+		}
+	}
+	return nil, false
 }
 
-// claim records that ch holds the lock it waited for, and that it builds s
-// unless s is nil.
-func (r *registry) claim(ch *chain, s *service) {
+// unwait records that f no longer waits for s.
+func (r *registry) unwait(f *frame, s *service) {
 	r.mu.Lock()
-	ch.waitingFor = nil
-	if s != nil {
-		s.owner = ch
+	defer r.mu.Unlock()
+	for a := f; a != nil; a = a.parent {
+		if a.waits[s]--; a.waits[s] == 0 {
+			delete(a.waits, s)
+		}
 	}
-	r.mu.Unlock()
+}
+
+// claim records that a new frame, below parent, builds s, and returns it.
+func (r *registry) claim(s *service, parent *frame) *frame {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s.owner = &frame{parent: parent}
+	return s.owner
 }
 
 // release records that s is no longer being built.
@@ -179,32 +210,28 @@ func (c *Container) resolve(name string) (any, error) {
 		return nil, fmt.Errorf("%w: %q", ErrNotFound, name)
 	}
 
-	// The lock is free unless another chain is checking or building s, so
-	// resolving a built service never touches the waits between chains.
-	ch, waited := c.chain, false
+	// The lock is free unless another build is checking or building s, so
+	// resolving a built service never touches the waits between builds. A
+	// root Resolve holds nothing that others could wait for, so its waits
+	// can never close a cycle and are not recorded.
 	if !s.mu.TryLock() {
-		if ch == nil {
-			ch = &chain{}
-		}
-		if err := c.reg.wait(ch, s, c.path); err != nil {
-			return nil, err
+		if c.frame != nil {
+			if err := c.reg.wait(c.frame, s, c.path); err != nil {
+				return nil, err
+			}
 		}
 		s.mu.Lock()
-		waited = true
+		if c.frame != nil {
+			c.reg.unwait(c.frame, s)
+		}
 	}
 	defer s.mu.Unlock()
 	if s.isBuilt {
-		if waited {
-			c.reg.claim(ch, nil)
-		}
 		return s.value, nil
 	}
-	if ch == nil {
-		ch = &chain{}
-	}
-	c.reg.claim(ch, s)
-	defer c.reg.release(s)
-	v, err := s.build(&Container{reg: c.reg, path: append(slices.Clip(c.path), name), chain: ch})
+	f := c.reg.claim(s, c.frame)
+	defer c.reg.release(s) // before the deferred unlock, so waiters never see a stale owner
+	v, err := s.build(&Container{reg: c.reg, path: append(slices.Clip(c.path), name), frame: f})
 	if err != nil {
 		if errors.Is(err, ErrCycle) {
 			return nil, err

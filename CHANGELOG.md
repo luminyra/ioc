@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A provider that resolves its dependencies on several goroutines with the `Container` it received no longer gets a false `ErrCycle` when one goroutine waits for a service another one is building. A real cycle across those goroutines is still reported.
+
 ## [0.1.0] - 2026-11-26
 
 ### Added
