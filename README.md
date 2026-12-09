@@ -12,7 +12,7 @@ ioc assembles your application for you. You tell it how to build each part, such
 Parts are looked up by their Go type, `c.Resolve[*sql.DB]()`, so asking for something that does not fit is a compile error rather than a runtime surprise.
 
 - **Resolve by type.** Go 1.27 generic methods on the container; no reflection-based injection, no struct tags, no string lookups.
-- **Typed keys for named parts.** `ioc.Key[*sql.DB]("db.replica")` names one of several values of the same type and still returns that type.
+- **Typed keys for named parts.** `ioc.Key[*sql.DB]("orders.replica")` names one of several values of the same type and still returns that type.
 - **Ordered startup and shutdown.** Services are built lazily on first use and closed in reverse build order through `Close`, `Shutdown(ctx)` or `io.Closer`.
 - **Safe by default.** Concurrent requests build a service once, and dependency cycles are reported with the full path instead of deadlocking.
 - **Fast lookups.** Resolving a built service takes about 14 ns and does not allocate.
@@ -38,7 +38,7 @@ For a small program, wiring constructors by hand in `main` is simpler and perfec
 go get github.com/luminyra/ioc
 ```
 
-ioc requires Go 1.27 or later and has no dependencies.
+ioc requires Go 1.27 or later and depends only on the standard library and the Luminyra foundation libraries `coll` and `fp`.
 
 ## Getting started
 
@@ -65,7 +65,7 @@ func (db *DB) Close() error {
 	return nil
 }
 
-type UserService struct{ db *DB }
+type OrderService struct{ db *DB }
 
 func newDB(c *ioc.Container) (*DB, error) {
 	cfg, err := c.Resolve[*Config]()
@@ -76,23 +76,23 @@ func newDB(c *ioc.Container) (*DB, error) {
 	return &DB{dsn: cfg.DSN}, nil
 }
 
-func newUserService(c *ioc.Container) (*UserService, error) {
+func newOrderService(c *ioc.Container) (*OrderService, error) {
 	db, err := c.Resolve[*DB]()
 	if err != nil {
 		return nil, err
 	}
-	return &UserService{db: db}, nil
+	return &OrderService{db: db}, nil
 }
 
 func main() {
 	c := ioc.New()
-	c.Supply(&Config{DSN: "postgres://localhost/app"}) // a ready value
+	c.Supply(&Config{DSN: "postgres://localhost/orders"}) // a ready value
 	c.Provide(newDB)                                    // built on first use
-	c.Provide(newUserService)
+	c.Provide(newOrderService)
 
 	// Asking for the service builds it and everything it depends on.
-	users := c.MustResolve[*UserService]()
-	fmt.Println("user service ready:", users.db != nil)
+	orders := c.MustResolve[*OrderService]()
+	fmt.Println("order service ready:", orders.db != nil)
 
 	// Close shuts services down in reverse build order.
 	if err := c.Close(context.Background()); err != nil {
@@ -102,15 +102,15 @@ func main() {
 ```
 
 ```text
-connecting to postgres://localhost/app
-user service ready: true
+connecting to postgres://localhost/orders
+order service ready: true
 closing database
 ```
 
 A provider is an ordinary function `func(*ioc.Container) (T, error)`: it resolves what it needs from the container it receives and returns the service. `Provide` infers the service type from that return type.
 
 <p align="center">
-  <a href="https://images.luminyra.dev/luminyra/github/ioc/demo.webp"><img src="https://images.luminyra.dev/luminyra/github/ioc/demo.webp" alt="The first UserService lookup builds DB and then UserService. The second lookup reuses the instance. Close calls the database close method in this example." width="760"></a>
+  <a href="https://images.luminyra.dev/luminyra/github/ioc/demo.webp"><img src="https://images.luminyra.dev/luminyra/github/ioc/demo.webp" alt="The first lookup builds the database and service. The second reuses the service instance, and closing the container closes the database." width="760"></a>
 </p>
 
 ## Common tasks
@@ -138,8 +138,8 @@ Each service is built once per container and reused afterwards. If a provider re
 
 ```go
 var (
-	Primary = ioc.Key[*sql.DB]("db.primary")
-	Replica = ioc.Key[*sql.DB]("db.replica")
+	Primary = ioc.Key[*sql.DB]("orders.primary")
+	Replica = ioc.Key[*sql.DB]("orders.replica")
 )
 
 Primary.Provide(c, openPrimary)
@@ -173,7 +173,7 @@ for name, err := range c.Check(ctx) { // services that implement ioc.Checker
 ### Handle wiring errors
 
 ```go
-_, err := c.Resolve[*UserService]()
+_, err := c.Resolve[*OrderService]()
 switch {
 case errors.Is(err, ioc.ErrNotFound):     // nothing registered for a type or key
 case errors.Is(err, ioc.ErrCycle):        // a service depends on itself, e.g. "a -> b -> a"
@@ -187,8 +187,8 @@ Build a fresh container in each test and supply fakes where production code prov
 
 ```go
 c := ioc.New()
-c.Supply[UserStore](fakeStore{}) // the interface your service resolves
-c.Provide(newUserService)
+c.Supply[OrderStore](fakeStore{}) // the interface your service resolves
+c.Provide(newOrderService)
 ```
 
 ## How it works
@@ -220,7 +220,7 @@ Resolving is a map lookup under a lock, cheap enough to call per request. Resolv
 | Introspect | `Container.Registered`, `Container.Built` |
 | Errors | `ErrNotFound`, `ErrCycle`, `ErrTypeMismatch` |
 
-The full reference with runnable examples is on [pkg.go.dev](https://pkg.go.dev/github.com/luminyra/ioc). Complete programs live in [`examples/`](examples): [`basic`](examples/basic/main.go) and [`lifecycle`](examples/lifecycle/main.go).
+The full reference with runnable examples is on [pkg.go.dev](https://pkg.go.dev/github.com/luminyra/ioc). Run the [registration and lifecycle examples](example_test.go) from a checkout with `make examples`.
 
 ## Versioning
 
