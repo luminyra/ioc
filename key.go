@@ -3,6 +3,8 @@ package ioc
 import (
 	"fmt"
 	"reflect"
+
+	"github.com/luminyra/fp"
 )
 
 // Key identifies a service of type T by name. Use it to register several
@@ -31,9 +33,8 @@ func (k Key[T]) Provide(c *Container, build func(*Container) (T, error)) {
 // when k is already registered.
 func (k Key[T]) Supply(c *Container, value T) {
 	c.reg.add(string(k), &service{
-		build:   func(*Container) (any, error) { return value, nil },
-		isBuilt: true,
-		value:   value,
+		build: func(*Container) (any, error) { return value, nil },
+		value: fp.Some[any](value),
 	})
 	c.reg.mu.Lock()
 	c.reg.order = append(c.reg.order, string(k))
