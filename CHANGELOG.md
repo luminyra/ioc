@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Planned version: v0.1.2.
+
+### Changed
+
+- Use `coll` and `fp` internally. The public API and behavior are unchanged.
+
 ## [0.1.1] - 2026-12-01
 
 ### Fixed

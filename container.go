@@ -9,6 +9,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/luminyra/coll"
+	"github.com/luminyra/fp"
 )
 
 var (
@@ -58,12 +61,11 @@ type registry struct {
 }
 
 type service struct {
-	name    string
-	mu      sync.Mutex // held while the service is checked or built
-	build   func(*Container) (any, error)
-	isBuilt bool
-	value   any
-	owner   *frame // the build in progress, protected by registry.mu
+	name  string
+	mu    sync.Mutex // held while the service is checked or built
+	build func(*Container) (any, error)
+	value fp.Option[any]
+	owner *frame // the build in progress, protected by registry.mu
 }
 
 // frame is one service being built: its provider and the goroutines that
@@ -133,9 +135,7 @@ func (r *registry) wait(f *frame, s *service, path []string) error {
 	defer r.mu.Unlock()
 	if route, ok := r.cycle(f, s, make(map[*service]bool)); ok {
 		names := append(slices.Clip(path), s.name)
-		for _, t := range route {
-			names = append(names, t.name)
-		}
+		names = append(names, coll.Map(route, func(t *service) string { return t.name })...)
 		return fmt.Errorf("%w: %s", ErrCycle, strings.Join(names, " -> "))
 	}
 	for a := f; a != nil; a = a.parent {
@@ -226,8 +226,8 @@ func (c *Container) resolve(name string) (any, error) {
 		}
 	}
 	defer s.mu.Unlock()
-	if s.isBuilt {
-		return s.value, nil
+	if value, ok := s.value.Get(); ok {
+		return value, nil
 	}
 	f := c.reg.claim(s, c.frame)
 	defer c.reg.release(s) // before the deferred unlock, so waiters never see a stale owner
@@ -238,7 +238,7 @@ func (c *Container) resolve(name string) (any, error) {
 		}
 		return nil, fmt.Errorf("ioc: build %q: %w", name, err)
 	}
-	s.value, s.isBuilt = v, true
+	s.value = fp.Some(v)
 	c.reg.mu.Lock()
 	c.reg.order = append(c.reg.order, name)
 	c.reg.mu.Unlock()
@@ -285,8 +285,8 @@ func (c *Container) Close(ctx context.Context) error {
 	for _, name := range slices.Backward(order) {
 		s := c.reg.lookup(name)
 		s.mu.Lock()
-		v := s.value
-		s.value, s.isBuilt = nil, false
+		v := s.value.OrZero()
+		s.value = fp.None[any]()
 		s.mu.Unlock()
 
 		if err := closeService(ctx, v); err != nil {
@@ -315,8 +315,8 @@ func (c *Container) builtServices() map[string]any {
 	for _, name := range names {
 		s := c.reg.lookup(name)
 		s.mu.Lock()
-		if s.isBuilt {
-			result[name] = s.value
+		if value, ok := s.value.Get(); ok {
+			result[name] = value
 		}
 		s.mu.Unlock()
 	}
