@@ -8,6 +8,7 @@ import (
 	"io"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -419,13 +420,16 @@ func (c *Container) Built() []string {
 	return coll.Map(c.reg.order, func(s *service) string { return c.reg.label(s.id) })
 }
 
-// Check calls Check on every built service that implements Checker and
-// returns the results by service name.
+// Check calls Check on every built service that implements Checker, one
+// after another, and returns the results by service name. A service built
+// under several keys, such as a pool also provided as an interface, is
+// checked once, under the key it was first built for. A panicking Check is
+// reported as that service's error.
 func (c *Container) Check(ctx context.Context) map[string]error {
 	result := make(map[string]error)
-	for name, v := range c.builtServices() {
-		if checker, ok := v.(Checker); ok {
-			result[name] = checker.Check(ctx)
+	for _, svc := range c.builtServices() {
+		if checker, ok := svc.value.(Checker); ok {
+			result[svc.name] = protect(func() error { return checker.Check(ctx) })
 		}
 	}
 	return result
@@ -435,24 +439,67 @@ func (c *Container) Check(ctx context.Context) map[string]error {
 // closed before the services it depends on. Every service is then reset, so
 // a later Resolve builds it again. Errors are joined and wrapped with the
 // service name. Close makes a Container itself a Closer.
+//
+// A service registered under several keys, such as a pool also provided as
+// an interface, is closed once, in the place of its first build. A panicking close is reported
+// as that service's error, and the other services are still closed. Close
+// waits for each service until ctx ends. Once it has ended, Close no longer
+// waits: it reports ctx.Err() for each service that has not finished
+// closing, still asks the remaining services to close, and returns, leaving
+// the unfinished closes running.
 func (c *Container) Close(ctx context.Context) error {
 	c.reg.mu.Lock()
 	order := c.reg.order
 	c.reg.order = nil
 	c.reg.mu.Unlock()
 
-	var errs []error
-	for _, s := range slices.Backward(order) {
+	values := make([]any, len(order))
+	first := make(map[any]int)
+	for i, s := range order {
 		s.mu.Lock()
-		v := s.value.OrZero()
+		values[i] = s.value.OrZero()
 		s.value = fp.None[any]()
 		s.mu.Unlock()
+		if id, ok := identity(values[i]); ok {
+			if _, seen := first[id]; !seen {
+				first[id] = i
+			}
+		}
+	}
 
-		if err := closeService(ctx, v); err != nil {
+	var errs []error
+	for i, s := range slices.Backward(order) {
+		if id, ok := identity(values[i]); ok && first[id] != i {
+			continue
+		}
+		if err := closeBounded(ctx, values[i]); err != nil {
 			errs = append(errs, fmt.Errorf("ioc: close %q: %w", c.reg.labelOf(s.id), err))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// closeBounded closes v and waits for it until ctx ends. The buffered result
+// lets the close finish after Close has stopped waiting.
+func closeBounded(ctx context.Context, v any) error {
+	switch v.(type) {
+	case Closer, shutdowner, io.Closer:
+	default:
+		return nil
+	}
+	result := make(chan error, 1)
+	go func() { result <- protect(func() error { return closeService(ctx, v) }) }()
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+	}
+	select {
+	case err := <-result:
+		return err
+	default:
+		return ctx.Err()
+	}
 }
 
 func closeService(ctx context.Context, v any) error {
@@ -465,6 +512,37 @@ func closeService(ctx context.Context, v any) error {
 		return svc.Close()
 	}
 	return nil
+}
+
+// identity returns a comparable identity for a service that is a reference,
+// so that a service registered under several keys is recognized. Pointers to
+// zero-size values may share an address, so they have no identity.
+func identity(v any) (any, bool) {
+	t := reflect.TypeOf(v)
+	if t == nil {
+		return nil, false
+	}
+	switch t.Kind() {
+	case reflect.Pointer:
+		return v, t.Elem().Size() > 0
+	case reflect.Chan, reflect.UnsafePointer:
+		return v, true
+	}
+	return nil, false
+}
+
+// protect calls call and turns a panic into an error that keeps the stack.
+func protect(call func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if cause, ok := r.(error); ok {
+				err = fmt.Errorf("panic: %w\n\n%s", cause, debug.Stack())
+			} else {
+				err = fmt.Errorf("panic: %v\n\n%s", r, debug.Stack())
+			}
+		}
+	}()
+	return call()
 }
 
 // qualified returns the name of t with the import paths of the named types
@@ -490,19 +568,33 @@ func qualified(t reflect.Type) string {
 	return t.String()
 }
 
-// builtServices returns a snapshot of the built services by name.
-func (c *Container) builtServices() map[string]any {
+type builtService struct {
+	name  string
+	value any
+}
+
+// builtServices returns a snapshot of the built services in build order,
+// each service once under the key it was first built for.
+func (c *Container) builtServices() []builtService {
 	c.reg.mu.Lock()
 	order := slices.Clone(c.reg.order)
 	c.reg.mu.Unlock()
-	result := make(map[string]any, len(order))
+	result := make([]builtService, 0, len(order))
+	seen := make(map[any]bool)
 	for _, s := range order {
 		s.mu.Lock()
 		value, ok := s.value.Get()
 		s.mu.Unlock()
-		if ok {
-			result[c.reg.labelOf(s.id)] = value
+		if !ok {
+			continue
 		}
+		if id, ok := identity(value); ok {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+		}
+		result = append(result, builtService{name: c.reg.labelOf(s.id), value: value})
 	}
 	return result
 }

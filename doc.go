@@ -36,7 +36,8 @@
 // order, through [Closer], a Shutdown(context.Context) error method such as
 // [net/http.Server.Shutdown], or [io.Closer], so a service is closed before
 // the services it depends on. [Container.Check] reports the health of the
-// services that implement [Checker].
+// services that implement [Checker]. A service registered under several
+// keys is closed and checked once.
 //
 // # Concurrency
 //

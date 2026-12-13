@@ -15,9 +15,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Breaking:** a default key identifies its service by type, not by the type's name, so types of the same name from different packages, such as `*text/template.Template` and `*html/template.Template`, are different services instead of colliding. Names shown by `Registered`, `Built`, `Check`, `Close` and errors stay as before, such as `"*sql.DB"`, except that two types sharing a name are both shown with their import paths. A `Key[T]` named after `T` is the default key of `T`, as before; a `Key` of another type with that name is no longer the same service.
 - Resolving a named `Key` takes a few nanoseconds more, since it compares the name with the name of its type.
+- `Close` waits for each service only until its context ends. A service whose close is still running then fails with the context's error, and the remaining services are still asked to close instead of waiting behind it. A panicking close or `Check` is reported as that service's error instead of crashing the caller and skipping the other services.
 
 ### Fixed
 
+- A service registered under several keys, such as a pool also provided as the interface its users resolve, is closed and checked once instead of once per key. It closes in the place of its first build. Pointers to zero-size values are still closed per key, since distinct ones may share an address.
 - A dependency cycle through a provider that resolves with a captured root `Container` instead of the one it received returns `ErrCycle` instead of deadlocking.
 - A type mismatch between two types whose names are equal but whose packages differ names both types with their import paths.
 

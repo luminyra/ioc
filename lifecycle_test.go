@@ -1,15 +1,153 @@
 package ioc
 
 import (
+	"context"
 	"errors"
 	htmltemplate "html/template"
+	"io"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	texttemplate "text/template"
 	"time"
 )
+
+// store is the interface a pool is often also registered under.
+type store interface{ Get() string }
+
+// pool fails a second Close, like *os.File or a net.Listener.
+type pool struct {
+	log    *[]string
+	closed atomic.Int32
+	checks atomic.Int32
+}
+
+func (p *pool) Get() string { return "row" }
+
+func (p *pool) Close() error {
+	*p.log = append(*p.log, "pool")
+	if p.closed.Add(1) > 1 {
+		return errors.New("already closed")
+	}
+	return nil
+}
+
+func (p *pool) Check(context.Context) error {
+	p.checks.Add(1)
+	return nil
+}
+
+type cache struct{ log *[]string }
+
+func (c *cache) Close() error {
+	*c.log = append(*c.log, "cache")
+	return nil
+}
+
+func TestCloseOnceUnderSeveralKeys(t *testing.T) {
+	var log []string
+	c := New()
+	c.Provide(func(*Container) (*pool, error) { return &pool{log: &log}, nil })
+	c.Provide(func(c *Container) (*cache, error) {
+		c.Need[*pool]()
+		return &cache{log: &log}, nil
+	})
+	c.Provide(func(c *Container) (store, error) { return c.Need[*pool](), nil })
+	c.MustResolve[*cache]()
+	p := c.MustResolve[store]().(*pool)
+
+	health := c.Check(t.Context())
+	if p.checks.Load() != 1 || len(health) != 1 || health["*ioc.pool"] != nil {
+		t.Fatalf("Check = %v after %d checks", health, p.checks.Load())
+	}
+
+	if err := c.Close(t.Context()); err != nil {
+		t.Fatalf("Close = %v", err)
+	}
+	// The pool closes once, in the place of its first build: after the cache
+	// that depends on it, although the alias was built last.
+	if !slices.Equal(log, []string{"cache", "pool"}) {
+		t.Fatalf("close order = %v", log)
+	}
+	if built := c.Built(); len(built) != 0 {
+		t.Fatalf("built after Close = %v", built)
+	}
+}
+
+type zero struct{}
+
+var zeroCloses atomic.Int32
+
+func (*zero) Close() error {
+	zeroCloses.Add(1)
+	return nil
+}
+
+func TestCloseDistinctZeroSizeServices(t *testing.T) {
+	zeroCloses.Store(0)
+	c := New()
+	Key[*zero]("a").Supply(c, &zero{})
+	Key[*zero]("b").Supply(c, &zero{})
+	if err := c.Close(t.Context()); err != nil || zeroCloses.Load() != 2 {
+		t.Fatalf("Close = %v after %d closes, want 2", err, zeroCloses.Load())
+	}
+}
+
+type closeFunc func() error
+
+func (f closeFunc) Close() error { return f() }
+
+func TestCloseRecoversPanics(t *testing.T) {
+	var log []string
+	c := New()
+	c.Supply(&cache{log: &log})
+	Key[io.Closer]("bad").Supply(c, closeFunc(func() error { panic("boom") }))
+	err := c.Close(t.Context())
+	if err == nil || !strings.HasPrefix(err.Error(), `ioc: close "bad": panic: boom`) {
+		t.Fatalf("Close = %v", err)
+	}
+	if !strings.Contains(err.Error(), "lifecycle_test.go") {
+		t.Errorf("panic error has no stack: %v", err)
+	}
+	if !slices.Equal(log, []string{"cache"}) {
+		t.Fatalf("services closed = %v", log)
+	}
+
+	panicErr := errors.New("closed twice")
+	Key[io.Closer]("err").Supply(c, closeFunc(func() error { panic(panicErr) }))
+	if err := c.Close(t.Context()); !errors.Is(err, panicErr) {
+		t.Fatalf("Close = %v, want it to wrap the panic error", err)
+	}
+}
+
+func TestCloseStopsWaitingWhenContextEnds(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	closed := make(chan struct{})
+	c := New()
+	Key[io.Closer]("first").Supply(c, closeFunc(func() error {
+		close(closed)
+		return nil
+	}))
+	Key[io.Closer]("stuck").Supply(c, closeFunc(func() error {
+		<-release
+		return nil
+	}))
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	err := c.Close(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.HasPrefix(err.Error(), `ioc: close "stuck": context deadline exceeded`) {
+		t.Fatalf("Close = %v", err)
+	}
+	// The service built before the stuck one is still asked to close.
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the service after the stuck one was not closed")
+	}
+}
 
 func TestRootContainerCycle(t *testing.T) {
 	a, b := Key[int]("a"), Key[int]("b")
