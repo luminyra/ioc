@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `Container.Need` and `Key.Need` take a dependency inside a provider without an error check: when the dependency fails to build, the provider stops and fails with that error.
+- The README explains what to register and what to build inside a provider.
+
 ## [0.1.2] - 2026-12-09
 
 ### Changed

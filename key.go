@@ -69,3 +69,30 @@ func (k Key[T]) MustResolve(c *Container) T {
 	}
 	return v
 }
+
+// Need returns the service under k for the provider that received c, and
+// ends that provider if it cannot. A provider that resolves its
+// dependencies with Need needs no error check for each:
+//
+//	c.Provide(func(c *ioc.Container) (*OrderService, error) {
+//		return NewOrderService(c.Need[*DB](), c.Need[*slog.Logger]()), nil
+//	})
+//
+// When resolving fails, Need does not return: the provider stops, and its
+// build fails with the error Resolve would have returned, just as if the
+// provider had returned it. Deferred functions in the provider still run.
+//
+// Call Need only on the provider's own goroutine, with the Container that
+// provider received. Anywhere else, such as on a goroutine the provider
+// started or on the root Container in main, Need behaves like MustResolve
+// and panics with the error.
+func (k Key[T]) Need(c *Container) T {
+	v, err := k.Resolve(c)
+	if err != nil {
+		if c.frame == nil {
+			panic(err)
+		}
+		panic(needFailure{c: c, err: err})
+	}
+	return v
+}

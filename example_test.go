@@ -129,3 +129,22 @@ func ExampleKey_errors() {
 	// true ioc: dependency cycle: orders -> payments -> orders
 	// true ioc: type mismatch: service "orders.primary" is *ioc_test.OrderDB, not string
 }
+
+func ExampleContainer_Need() {
+	type Config struct{ DSN string }
+	type OrderService struct{ db *OrderDB }
+
+	c := ioc.New()
+	c.Provide(func(c *ioc.Container) (*OrderDB, error) {
+		return &OrderDB{dsn: c.Need[*Config]().DSN}, nil
+	})
+	c.Provide(func(c *ioc.Container) (*OrderService, error) {
+		return &OrderService{db: c.Need[*OrderDB]()}, nil
+	})
+
+	// *Config was never supplied, so both providers stop at their Need.
+	_, err := c.Resolve[*OrderService]()
+	fmt.Println(err)
+	// Output:
+	// ioc: build "*ioc_test.OrderService": ioc: build "*ioc_test.OrderDB": ioc: service not found: "*ioc_test.Config"
+}

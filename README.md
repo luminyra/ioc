@@ -68,20 +68,13 @@ func (db *DB) Close() error {
 type OrderService struct{ db *DB }
 
 func newDB(c *ioc.Container) (*DB, error) {
-	cfg, err := c.Resolve[*Config]()
-	if err != nil {
-		return nil, err
-	}
+	cfg := c.Need[*Config]()
 	fmt.Println("connecting to", cfg.DSN)
 	return &DB{dsn: cfg.DSN}, nil
 }
 
 func newOrderService(c *ioc.Container) (*OrderService, error) {
-	db, err := c.Resolve[*DB]()
-	if err != nil {
-		return nil, err
-	}
-	return &OrderService{db: db}, nil
+	return &OrderService{db: c.Need[*DB]()}, nil
 }
 
 func main() {
@@ -107,7 +100,7 @@ order service ready: true
 closing database
 ```
 
-A provider is an ordinary function `func(*ioc.Container) (T, error)`: it resolves what it needs from the container it receives and returns the service. `Provide` infers the service type from that return type.
+A provider is an ordinary function `func(*ioc.Container) (T, error)`: it takes what it needs from the container it receives and returns the service. `Provide` infers the service type from that return type. `c.Need[T]()` returns a dependency; if it cannot be built, the provider stops there and fails with that error, so a provider needs no error check per dependency.
 
 <p align="center">
   <a href="https://images.luminyra.dev/luminyra/github/ioc/demo.webp"><img src="https://images.luminyra.dev/luminyra/github/ioc/demo.webp" alt="The first lookup builds the database and service. The second reuses the service instance, and closing the container closes the database." width="760"></a>
@@ -133,6 +126,29 @@ logger := c.MustResolve[*slog.Logger]()  // panics instead; fine in main
 ```
 
 Each service is built once per container and reused afterwards. If a provider returns an error, nothing is cached and the next `Resolve` tries again.
+
+### Take dependencies in a provider
+
+```go
+c.Provide(func(c *ioc.Container) (*OrderService, error) {
+	return NewOrderService(c.Need[*DB](), c.Need[*slog.Logger](), c.Need[Clock]()), nil
+})
+```
+
+`Need` is `Resolve` for providers. When a dependency fails to build, `Need` does not return: the provider stops, its deferred functions run, and its build fails with the same error `Resolve` would have given, such as `ioc: build "*OrderService": ioc: build "*DB": connection refused`. Use `Resolve` instead where a provider can do without a dependency. Call `Need` only on the provider's own goroutine; elsewhere it panics like `MustResolve`.
+
+### Decide what to register
+
+Register the parts that are shared or have a lifecycle: the config, the logger, pools and clients, servers, and the services that several others use. Build the small parts that one provider alone needs, such as a repository over the database, right inside that provider:
+
+```go
+c.Provide(func(c *ioc.Container) (*OrderService, error) {
+	db := c.Need[*sql.DB]()
+	return NewOrderService(NewOrderRepository(db), NewCustomerRepository(db)), nil
+})
+```
+
+Fewer registrations keep the wiring short and readable. Register a part as soon as a second provider needs it, or when a test wants to replace it.
 
 ### Register several services of the same type
 
@@ -196,6 +212,7 @@ c.Provide(newOrderService)
 - `Provide` and `Supply` register under `DefaultKey[T]()`, the type's name such as `"*sql.DB"`; a `Key[T]` registers under its own name. Lookups are by key, and the stored value is checked against `T`.
 - A provider receives a `*Container` that records the resolution path, which is how cycles are detected. Do not keep that value after the provider returns.
 - A `Container` is safe for concurrent use; concurrent resolutions of the same service build it once. A cycle is reported with `ErrCycle` even when it spans several goroutines, such as one resolving `a` (which needs `b`) while another resolves `b` (which needs `a`): before a resolution waits for a service that another one is building, it checks that the other is not, directly or through others, waiting for it. A provider may resolve its dependencies in parallel with the `Container` it received, as long as those goroutines finish before it returns. The check runs only when a resolution has to wait, so resolving a built service stays at about 12 ns with no allocations.
+- `Need` ends a provider by panicking with a value that only the build of that provider recovers, so it works however deeply providers nest, and any other panic passes through unchanged.
 - `Registered` and `Built` list service names, which helps when debugging wiring.
 
 ## Performance
@@ -216,6 +233,7 @@ Resolving is a map lookup under a lock, cheap enough to call per request. Resolv
 | Create | `New` |
 | Register | `Container.Provide`, `Container.Supply`, `Key.Provide`, `Key.Supply` |
 | Resolve | `Container.Resolve`, `Container.MustResolve`, `Key.Resolve`, `Key.MustResolve`, `DefaultKey` |
+| Take dependencies in a provider | `Container.Need`, `Key.Need` |
 | Lifecycle | `Container.Close`, `Container.Check`, `Closer`, `Checker` |
 | Introspect | `Container.Registered`, `Container.Built` |
 | Errors | `ErrNotFound`, `ErrCycle`, `ErrTypeMismatch` |

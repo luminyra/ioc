@@ -11,13 +11,13 @@
 //	c := ioc.New()
 //	c.Supply(cfg)
 //	c.Provide(func(c *ioc.Container) (*DB, error) {
-//		cfg, err := c.Resolve[*Config]()
-//		if err != nil {
-//			return nil, err
-//		}
-//		return OpenDB(cfg)
+//		return OpenDB(c.Need[*Config]())
 //	})
 //	db := c.MustResolve[*DB]()
+//
+// Inside a provider, [Container.Need] returns a dependency or, when it
+// cannot be built, ends the provider with that error, so each dependency
+// needs no error check. [Container.Resolve] returns the error instead.
 //
 // # Several services of one type
 //

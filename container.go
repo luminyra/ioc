@@ -116,6 +116,12 @@ func (c *Container) MustResolve[T any]() T {
 	return DefaultKey[T]().MustResolve(c)
 }
 
+// Need returns the default service of type T for a provider, as in
+// c.Need[*sql.DB](). See [Key.Need].
+func (c *Container) Need[T any]() T {
+	return DefaultKey[T]().Need(c)
+}
+
 func (r *registry) add(name string, s *service) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -231,7 +237,7 @@ func (c *Container) resolve(name string) (any, error) {
 	}
 	f := c.reg.claim(s, c.frame)
 	defer c.reg.release(s) // before the deferred unlock, so waiters never see a stale owner
-	v, err := s.build(&Container{reg: c.reg, path: append(slices.Clip(c.path), name), frame: f})
+	v, err := build(s, &Container{reg: c.reg, path: append(slices.Clip(c.path), name), frame: f})
 	if err != nil {
 		if errors.Is(err, ErrCycle) {
 			return nil, err
@@ -243,6 +249,35 @@ func (c *Container) resolve(name string) (any, error) {
 	c.reg.order = append(c.reg.order, name)
 	c.reg.mu.Unlock()
 	return v, nil
+}
+
+// needFailure is the panic value with which Need ends a provider. It holds
+// the container the provider received, so that only that provider's build
+// takes it for its own.
+type needFailure struct {
+	c   *Container
+	err error
+}
+
+// Error lets a Need that escapes every provider, such as one called on a
+// goroutine, crash with a readable message.
+func (f needFailure) Error() string { return f.err.Error() }
+
+func (f needFailure) Unwrap() error { return f.err }
+
+// build runs the provider of s with c, turning a failed Need on c into the
+// provider's error.
+func build(s *service, c *Container) (v any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			failure, ok := r.(needFailure)
+			if !ok || failure.c != c {
+				panic(r)
+			}
+			v, err = nil, failure.err
+		}
+	}()
+	return s.build(c)
 }
 
 // Registered returns the names of all registered services, sorted.
