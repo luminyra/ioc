@@ -81,6 +81,9 @@ func (k Key[T]) MustResolve(c *Container) T {
 // When resolving fails, Need does not return: the provider stops, and its
 // build fails with the error Resolve would have returned, just as if the
 // provider had returned it. Deferred functions in the provider still run.
+// Need stops the provider with a panic, so a provider that recovers panics
+// itself must panic again with any value it does not handle; otherwise it
+// swallows the failure and returns a service without the dependency.
 //
 // Call Need only on the provider's own goroutine, with the Container that
 // provider received. Anywhere else, such as on a goroutine the provider

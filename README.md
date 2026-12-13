@@ -135,7 +135,9 @@ c.Provide(func(c *ioc.Container) (*OrderService, error) {
 })
 ```
 
-`Need` is `Resolve` for providers. When a dependency fails to build, `Need` does not return: the provider stops, its deferred functions run, and its build fails with the same error `Resolve` would have given, such as `ioc: build "*OrderService": ioc: build "*DB": connection refused`. Use `Resolve` instead where a provider can do without a dependency. Call `Need` only on the provider's own goroutine; elsewhere it panics like `MustResolve`.
+`Need` is `Resolve` for providers. When a dependency fails to build, `Need` does not return: the provider stops, its deferred functions run, and its build fails with the same error `Resolve` would have given, such as `ioc: build "*OrderService": ioc: build "*DB": connection refused`. Use `Resolve` instead where a provider can do without a dependency. Call `Need` only on the provider's own goroutine; elsewhere it panics like `MustResolve`. `Need` stops the provider with a panic, so a provider with its own deferred `recover` must panic again with any value it does not handle, or it swallows the failure.
+
+In short: `Need` in providers, `Resolve` where the caller handles the error, and `MustResolve` in `main`, where a missing service should stop the program.
 
 ### Decide what to register
 
