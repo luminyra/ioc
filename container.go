@@ -1,11 +1,13 @@
 package ioc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -86,6 +88,7 @@ type service struct {
 // would close a cycle.
 type frame struct {
 	parent *frame
+	goid   uint64           // the goroutine that runs the provider
 	waits  map[*service]int // services waited for in this frame or below it, protected by registry.mu
 }
 
@@ -241,12 +244,21 @@ func (r *registry) unwait(f *frame, s *service) {
 	}
 }
 
-// claim records that a new frame, below parent, builds s, and returns it.
-func (r *registry) claim(s *service, parent *frame) *frame {
+// claim records that a new frame, below parent, builds s on goroutine g,
+// and returns it.
+func (r *registry) claim(s *service, parent *frame, g uint64) *frame {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s.owner = &frame{parent: parent}
+	s.owner = &frame{parent: parent, goid: g}
 	return s.owner
+}
+
+// builtBy reports whether goroutine g is building s. Such a build is further
+// up g's own stack, since a build ends on the goroutine that claimed it.
+func (r *registry) builtBy(s *service, g uint64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return s.owner != nil && s.owner.goid == g
 }
 
 // release records that s is no longer being built.
@@ -279,26 +291,14 @@ func (c *Container) resolve(k id) (any, error) {
 		return nil, fmt.Errorf("%w: %s", ErrCycle, c.reg.routeOf(c.path, []*service{s}))
 	}
 
-	// The lock is free unless another build is checking or building s, so
-	// resolving a built service never touches the waits between builds. A
-	// root Resolve holds nothing that others could wait for, so its waits
-	// can never close a cycle and are not recorded.
-	if !s.mu.TryLock() {
-		if c.frame != nil {
-			if err := c.reg.wait(c.frame, s, c.path); err != nil {
-				return nil, err
-			}
-		}
-		s.mu.Lock()
-		if c.frame != nil {
-			c.reg.unwait(c.frame, s)
-		}
+	if err := c.lock(s); err != nil {
+		return nil, err
 	}
 	defer s.mu.Unlock()
 	if value, ok := s.value.Get(); ok {
 		return value, nil
 	}
-	f := c.reg.claim(s, c.frame)
+	f := c.reg.claim(s, c.frame, goid())
 	defer c.reg.release(s) // before the deferred unlock, so waiters never see a stale owner
 	v, err := build(s, &Container{reg: c.reg, path: append(slices.Clip(c.path), s), frame: f})
 	if err != nil {
@@ -314,11 +314,53 @@ func (c *Container) resolve(k id) (any, error) {
 	return v, nil
 }
 
+// lock locks s for checking or building it, or reports the cycle that
+// waiting for it would close.
+func (c *Container) lock(s *service) error {
+	// The lock is free unless another build is checking or building s, so
+	// resolving a built service never touches the waits between builds. A
+	// root Resolve holds nothing that others could wait for, so its waits
+	// can never close a cycle and are not recorded.
+	//
+	// A provider that resolves with a Container other than the one it
+	// received, such as a root Container it captured, starts a chain that
+	// knows nothing of the builds it runs in. If such a chain needs a
+	// service that its own goroutine is building, waiting would never end.
+	if s.mu.TryLock() {
+		return nil
+	}
+	if c.reg.builtBy(s, goid()) {
+		return fmt.Errorf("%w: %s: %q is resolved again while it is being built; resolve dependencies with the Container the provider receives",
+			ErrCycle, c.reg.routeOf(c.path, []*service{s}), c.reg.labelOf(s.id))
+	}
+	if c.frame != nil {
+		if err := c.reg.wait(c.frame, s, c.path); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	if c.frame != nil {
+		c.reg.unwait(c.frame, s)
+	}
+	return nil
+}
+
 // routeOf is route for callers that do not hold r.mu.
 func (r *registry) routeOf(chain ...[]*service) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.route(chain...)
+}
+
+// goid returns the ID of the calling goroutine, read from the header of its
+// stack trace, "goroutine 18 [running]:". The ID serves only to recognize a
+// goroutine that waits for a build it runs itself.
+func goid() uint64 {
+	var buf [64]byte
+	header := bytes.TrimPrefix(buf[:runtime.Stack(buf[:], false)], []byte("goroutine "))
+	id, _, _ := bytes.Cut(header, []byte(" "))
+	n, _ := strconv.ParseUint(string(id), 10, 64)
+	return n
 }
 
 // needFailure is the panic value with which Need ends a provider. It holds

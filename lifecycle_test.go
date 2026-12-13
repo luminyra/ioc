@@ -8,7 +8,72 @@ import (
 	"strings"
 	"testing"
 	texttemplate "text/template"
+	"time"
 )
+
+func TestRootContainerCycle(t *testing.T) {
+	a, b := Key[int]("a"), Key[int]("b")
+	root := New()
+	// The providers capture root instead of using the Container they receive.
+	a.Provide(root, func(*Container) (int, error) { return b.Resolve(root) })
+	b.Provide(root, func(*Container) (int, error) { return a.Resolve(root) })
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.Resolve(root)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrCycle) || !strings.Contains(err.Error(), `"a" is resolved again while it is being built`) {
+			t.Fatalf("err = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cycle through the root Container deadlocked")
+	}
+}
+
+func TestMixedContainerCycle(t *testing.T) {
+	a, b := Key[int]("a"), Key[int]("b")
+	root := New()
+	a.Provide(root, func(*Container) (int, error) { return b.Resolve(root) })
+	b.Provide(root, a.Resolve) // the right Container, but its chain starts at b
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.Resolve(root)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrCycle) || !strings.Contains(err.Error(), "b -> a") {
+			t.Fatalf("err = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cycle through the root Container deadlocked")
+	}
+}
+
+func TestRootContainerWaitsForAnotherGoroutine(t *testing.T) {
+	root := New()
+	building := make(chan struct{})
+	release := make(chan struct{})
+	root.Provide(func(*Container) (*config, error) {
+		close(building)
+		<-release
+		return &config{dsn: "slow"}, nil
+	})
+	first := make(chan *config)
+	go func() { first <- root.MustResolve[*config]() }()
+	<-building
+	second := make(chan *config)
+	go func() { second <- root.MustResolve[*config]() }()
+	time.Sleep(10 * time.Millisecond) // let the second Resolve wait
+	close(release)
+	if a, b := <-first, <-second; a != b {
+		t.Fatal("concurrent resolutions built two services")
+	}
+}
 
 func TestDefaultKeysOfEqualNames(t *testing.T) {
 	c := New()

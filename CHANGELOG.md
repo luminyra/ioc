@@ -18,6 +18,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A dependency cycle through a provider that resolves with a captured root `Container` instead of the one it received returns `ErrCycle` instead of deadlocking.
 - A type mismatch between two types whose names are equal but whose packages differ names both types with their import paths.
 
 ## [0.1.2] - 2026-12-09
