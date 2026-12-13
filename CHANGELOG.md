@@ -10,9 +10,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `Container.Need` and `Key.Need` take a dependency inside a provider without an error check: when the dependency fails to build, the provider stops and fails with that error.
 - The README explains what to register and what to build inside a provider.
+- `Container.Adopt` and `Key.Adopt` register a ready value and hand it to the container, which closes it on `Close`.
 
 ### Changed
 
+- **Breaking:** `Close` no longer closes values registered with `Supply`: whoever creates a value closes it. Register a value with `Adopt` to have the container close it as before. A service that a provider returns but that was also supplied, such as an interface alias of a supplied pool, is not closed either. `Check` still checks supplied values.
 - **Breaking:** a default key identifies its service by type, not by the type's name, so types of the same name from different packages, such as `*text/template.Template` and `*html/template.Template`, are different services instead of colliding. Names shown by `Registered`, `Built`, `Check`, `Close` and errors stay as before, such as `"*sql.DB"`, except that two types sharing a name are both shown with their import paths. A `Key[T]` named after `T` is the default key of `T`, as before; a `Key` of another type with that name is no longer the same service.
 - Resolving a named `Key` takes a few nanoseconds more, since it compares the name with the name of its type.
 - `Close` waits for each service only until its context ends. A service whose close is still running then fails with the context's error, and the remaining services are still asked to close instead of waiting behind it. A panicking close or `Check` is reported as that service's error instead of crashing the caller and skipping the other services.

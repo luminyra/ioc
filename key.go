@@ -36,12 +36,13 @@ func (k Key[T]) id() id {
 func typeID[T any]() id { return id{typ: reflect.TypeFor[T]()} }
 
 func provide[T any](c *Container, k id, build func(*Container) (T, error)) {
-	c.reg.add(&service{id: k, build: func(c *Container) (any, error) { return build(c) }})
+	c.reg.add(&service{id: k, owned: true, build: func(c *Container) (any, error) { return build(c) }})
 }
 
-func supply[T any](c *Container, k id, value T) {
+func supply[T any](c *Container, k id, value T, owned bool) {
 	s := &service{
 		id:    k,
+		owned: owned,
 		build: func(*Container) (any, error) { return value, nil },
 		value: fp.Some[any](value),
 	}
@@ -73,17 +74,26 @@ func resolve[T any](c *Container, k id) (T, error) {
 }
 
 // Provide registers build as the provider of the service under k. The service
-// is built on first resolution and then reused. A build error is returned to
-// the caller, and build runs again on the next resolution. Provide panics when
-// k is already registered.
+// is built on first resolution and then reused, and Close closes it. A build
+// error is returned to the caller, and build runs again on the next
+// resolution. Provide panics when k is already registered.
 func (k Key[T]) Provide(c *Container, build func(*Container) (T, error)) {
 	provide(c, k.id(), build)
 }
 
-// Supply registers value as the already built service under k. Supply panics
-// when k is already registered.
+// Supply registers value as the already built service under k. The value
+// stays the caller's: Close does not close it, although Check still
+// checks it. Use Adopt to hand it to the Container. Supply panics when
+// k is already registered.
 func (k Key[T]) Supply(c *Container, value T) {
-	supply(c, k.id(), value)
+	supply(c, k.id(), value, false)
+}
+
+// Adopt registers value as the already built service under k and hands it
+// to the Container, which closes it on Close like a service it built. Adopt
+// panics when k is already registered.
+func (k Key[T]) Adopt(c *Container, value T) {
+	supply(c, k.id(), value, true)
 }
 
 // Resolve returns the service under k, building it and its dependencies on

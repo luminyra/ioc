@@ -88,8 +88,8 @@ func (*zero) Close() error {
 func TestCloseDistinctZeroSizeServices(t *testing.T) {
 	zeroCloses.Store(0)
 	c := New()
-	Key[*zero]("a").Supply(c, &zero{})
-	Key[*zero]("b").Supply(c, &zero{})
+	Key[*zero]("a").Adopt(c, &zero{})
+	Key[*zero]("b").Adopt(c, &zero{})
 	if err := c.Close(t.Context()); err != nil || zeroCloses.Load() != 2 {
 		t.Fatalf("Close = %v after %d closes, want 2", err, zeroCloses.Load())
 	}
@@ -102,8 +102,8 @@ func (f closeFunc) Close() error { return f() }
 func TestCloseRecoversPanics(t *testing.T) {
 	var log []string
 	c := New()
-	c.Supply(&cache{log: &log})
-	Key[io.Closer]("bad").Supply(c, closeFunc(func() error { panic("boom") }))
+	c.Adopt(&cache{log: &log})
+	Key[io.Closer]("bad").Adopt(c, closeFunc(func() error { panic("boom") }))
 	err := c.Close(t.Context())
 	if err == nil || !strings.HasPrefix(err.Error(), `ioc: close "bad": panic: boom`) {
 		t.Fatalf("Close = %v", err)
@@ -116,7 +116,7 @@ func TestCloseRecoversPanics(t *testing.T) {
 	}
 
 	panicErr := errors.New("closed twice")
-	Key[io.Closer]("err").Supply(c, closeFunc(func() error { panic(panicErr) }))
+	Key[io.Closer]("err").Adopt(c, closeFunc(func() error { panic(panicErr) }))
 	if err := c.Close(t.Context()); !errors.Is(err, panicErr) {
 		t.Fatalf("Close = %v, want it to wrap the panic error", err)
 	}
@@ -127,11 +127,11 @@ func TestCloseStopsWaitingWhenContextEnds(t *testing.T) {
 	defer close(release)
 	closed := make(chan struct{})
 	c := New()
-	Key[io.Closer]("first").Supply(c, closeFunc(func() error {
+	Key[io.Closer]("first").Adopt(c, closeFunc(func() error {
 		close(closed)
 		return nil
 	}))
-	Key[io.Closer]("stuck").Supply(c, closeFunc(func() error {
+	Key[io.Closer]("stuck").Adopt(c, closeFunc(func() error {
 		<-release
 		return nil
 	}))
@@ -273,5 +273,28 @@ func TestQualified(t *testing.T) {
 		if got := qualified(tc.typ); got != tc.want {
 			t.Errorf("qualified(%s) = %q, want %q", tc.typ, got, tc.want)
 		}
+	}
+}
+
+func TestSupplyStaysWithTheCaller(t *testing.T) {
+	var log []string
+	c := New()
+	supplied := &pool{log: &log}
+	c.Supply(supplied)
+	// An interface alias built by a provider is still the caller's pool.
+	c.Provide(func(c *Container) (store, error) { return c.Need[*pool](), nil })
+	Key[*cache]("adopted").Adopt(c, &cache{log: &log})
+	c.Provide(func(*Container) (*cache, error) { return &cache{log: &log}, nil })
+	c.MustResolve[store]()
+	c.MustResolve[*cache]()
+
+	if health := c.Check(t.Context()); len(health) != 1 || supplied.checks.Load() != 1 {
+		t.Fatalf("Check = %v after %d checks of the supplied pool", health, supplied.checks.Load())
+	}
+	if err := c.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(log, []string{"cache", "cache"}) || supplied.closed.Load() != 0 {
+		t.Fatalf("closed %v, supplied pool closed %d times", log, supplied.closed.Load())
 	}
 }

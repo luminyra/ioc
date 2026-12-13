@@ -69,8 +69,9 @@ func Example() {
 
 func ExampleContainer_Close() {
 	c := ioc.New()
-	ioc.Key[*OrderDB]("orders.primary").Supply(c, &OrderDB{dsn: "postgres://primary/orders"})
-	ioc.Key[*OrderDB]("orders.replica").Supply(c, &OrderDB{dsn: "postgres://replica/orders"})
+	// Adopt hands the databases to the container, so Close closes them.
+	ioc.Key[*OrderDB]("orders.primary").Adopt(c, &OrderDB{dsn: "postgres://primary/orders"})
+	ioc.Key[*OrderDB]("orders.replica").Adopt(c, &OrderDB{dsn: "postgres://replica/orders"})
 
 	if err := c.Close(context.Background()); err != nil {
 		panic(err)

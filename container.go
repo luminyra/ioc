@@ -76,6 +76,7 @@ type registry struct {
 
 type service struct {
 	id    id
+	owned bool       // Close closes the value
 	mu    sync.Mutex // held while the service is checked or built
 	build func(*Container) (any, error)
 	value fp.Option[any]
@@ -121,7 +122,13 @@ func (c *Container) Provide[T any](build func(*Container) (T, error)) {
 
 // Supply registers value as the default service of type T. See [Key.Supply].
 func (c *Container) Supply[T any](value T) {
-	supply(c, typeID[T](), value)
+	supply(c, typeID[T](), value, false)
+}
+
+// Adopt registers value as the default service of type T and hands it to the
+// Container, which closes it on Close. See [Key.Adopt].
+func (c *Container) Adopt[T any](value T) {
+	supply(c, typeID[T](), value, true)
 }
 
 // Resolve returns the default service of type T, as in c.Resolve[*sql.DB]().
@@ -436,12 +443,15 @@ func (c *Container) Check(ctx context.Context) map[string]error {
 }
 
 // Close releases the built services in reverse build order, so a service is
-// closed before the services it depends on. Every service is then reset, so
-// a later Resolve builds it again. Errors are joined and wrapped with the
-// service name. Close makes a Container itself a Closer.
+// closed before the services it depends on. It closes the services built by
+// providers and the values handed over with Adopt, but not the values
+// registered with Supply, which stay with the caller who created them. Every
+// service is then reset, so a later Resolve builds it again. Errors are joined and wrapped with
+// the service name. Close makes a Container itself a Closer.
 //
 // A service registered under several keys, such as a pool also provided as
-// an interface, is closed once, in the place of its first build. A panicking close is reported
+// an interface, is closed once, in the place of its first build, and not at
+// all when one of the keys has it from Supply. A panicking close is reported
 // as that service's error, and the other services are still closed. Close
 // waits for each service until ctx ends. Once it has ended, Close no longer
 // waits: it reports ctx.Err() for each service that has not finished
@@ -455,6 +465,7 @@ func (c *Container) Close(ctx context.Context) error {
 
 	values := make([]any, len(order))
 	first := make(map[any]int)
+	supplied := make(map[any]bool)
 	for i, s := range order {
 		s.mu.Lock()
 		values[i] = s.value.OrZero()
@@ -464,12 +475,18 @@ func (c *Container) Close(ctx context.Context) error {
 			if _, seen := first[id]; !seen {
 				first[id] = i
 			}
+			if !s.owned {
+				supplied[id] = true
+			}
 		}
 	}
 
 	var errs []error
 	for i, s := range slices.Backward(order) {
-		if id, ok := identity(values[i]); ok && first[id] != i {
+		if !s.owned {
+			continue
+		}
+		if id, ok := identity(values[i]); ok && (first[id] != i || supplied[id]) {
 			continue
 		}
 		if err := closeBounded(ctx, values[i]); err != nil {

@@ -111,10 +111,13 @@ A provider is an ordinary function `func(*ioc.Container) (T, error)`: it takes w
 ### Register values and providers
 
 ```go
-c.Supply(cfg)            // a value you already have
-c.Provide(newDB)         // func(*ioc.Container) (*DB, error), built on first Resolve
+c.Supply(cfg)            // a value you already have, and keep: Close leaves it alone
+c.Adopt(pool)            // a value you hand over: Close closes it
+c.Provide(newDB)         // func(*ioc.Container) (*DB, error), built on first Resolve; Close closes it
 c.Provide(newHTTPServer) // dependencies are resolved inside the provider
 ```
+
+Whoever creates a value closes it. The container closes what its providers build and what you `Adopt`; a value you `Supply` stays yours, so close it yourself, after the container. `Check` checks supplied values all the same.
 
 Registering the same type twice panics, because it is always a wiring mistake.
 
@@ -178,7 +181,7 @@ if err := c.Close(ctx); err != nil {
 
 A service is closed if it has `Close(ctx) error` (`ioc.Closer`), `Shutdown(ctx) error` like `*http.Server`, or `Close() error` (`io.Closer`). After `Close`, services are rebuilt on the next `Resolve`.
 
-A service registered under several keys, such as a pool that is also provided as the interface its users resolve, is closed once, in the place of its first build. A panicking close is reported as that service's error and the others are still closed. `Close` waits for each service until `ctx` ends; after that it reports `context.DeadlineExceeded` for every service that has not finished closing, still asks the remaining ones to close, and returns without waiting for them.
+A service registered under several keys, such as a pool that is also provided as the interface its users resolve, is closed once, in the place of its first build, and not at all if it was supplied. A panicking close is reported as that service's error and the others are still closed. `Close` waits for each service until `ctx` ends; after that it reports `context.DeadlineExceeded` for every service that has not finished closing, still asks the remaining ones to close, and returns without waiting for them.
 
 ### Report health
 
@@ -215,7 +218,7 @@ c.Provide(newOrderService)
 
 ## How it works
 
-- `Provide` and `Supply` register under `DefaultKey[T]()`, which identifies the service by the type itself and is named after it, such as `"*sql.DB"`; a `Key[T]` registers under its own name, and one named after `T` is the default key. Lookups are by key, and the stored value of a named key is checked against `T`. Two types of the same name from different packages, such as `*text/template.Template` and `*html/template.Template`, are different services; `Registered`, `Built`, `Check` and errors then name both with their import paths.
+- `Provide`, `Supply` and `Adopt` register under `DefaultKey[T]()`, which identifies the service by the type itself and is named after it, such as `"*sql.DB"`; a `Key[T]` registers under its own name, and one named after `T` is the default key. Lookups are by key, and the stored value of a named key is checked against `T`. Two types of the same name from different packages, such as `*text/template.Template` and `*html/template.Template`, are different services; `Registered`, `Built`, `Check` and errors then name both with their import paths.
 - A provider receives a `*Container` that records the resolution path, which is how cycles are detected. Do not keep that value after the provider returns.
 - A `Container` is safe for concurrent use; concurrent resolutions of the same service build it once. A cycle is reported with `ErrCycle` even when it spans several goroutines, such as one resolving `a` (which needs `b`) while another resolves `b` (which needs `a`): before a resolution waits for a service that another one is building, it checks that the other is not, directly or through others, waiting for it. A provider may resolve its dependencies in parallel with the `Container` it received, as long as those goroutines finish before it returns. The check runs only when a resolution has to wait, so resolving a built service stays at about 16 ns with no allocations.
 - A provider that resolves with another `Container` than the one it received, such as a root `Container` captured in a closure, loses the resolution path. A cycle through it is still reported with `ErrCycle` instead of deadlocking, because a resolution never waits for a service that its own goroutine is building.
@@ -238,7 +241,7 @@ Resolving is a map lookup under a lock, cheap enough to call per request. Resolv
 | Task | API |
 | --- | --- |
 | Create | `New` |
-| Register | `Container.Provide`, `Container.Supply`, `Key.Provide`, `Key.Supply` |
+| Register | `Container.Provide`, `Container.Supply`, `Container.Adopt`, `Key.Provide`, `Key.Supply`, `Key.Adopt` |
 | Resolve | `Container.Resolve`, `Container.MustResolve`, `Key.Resolve`, `Key.MustResolve`, `DefaultKey` |
 | Take dependencies in a provider | `Container.Need`, `Key.Need` |
 | Lifecycle | `Container.Close`, `Container.Check`, `Closer`, `Checker` |
