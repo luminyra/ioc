@@ -5,8 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -50,18 +51,28 @@ type shutdowner interface {
 // in parallel, but every such use must end before the provider returns.
 type Container struct {
 	reg   *registry
-	path  []string // names being built on this resolution chain
-	frame *frame   // the service this Container's provider builds, nil at the root
+	path  []*service // services being built on this resolution chain
+	frame *frame     // the service this Container's provider builds, nil at the root
+}
+
+// id identifies a registration: a default key by its type, so that types of
+// the same name from different packages do not meet, and a named Key by its
+// name.
+type id struct {
+	typ  reflect.Type
+	name string
 }
 
 type registry struct {
-	mu       sync.Mutex
-	services map[string]*service
-	order    []string // names in build completion order
+	mu     sync.Mutex
+	byType map[reflect.Type]*service // default keys
+	byName map[string]*service       // named keys
+	labels map[string]int            // registrations by plain label, to tell equal labels apart
+	order  []*service                // services in build completion order
 }
 
 type service struct {
-	name  string
+	id    id
 	mu    sync.Mutex // held while the service is checked or built
 	build func(*Container) (any, error)
 	value fp.Option[any]
@@ -91,24 +102,28 @@ func (f *frame) contains(d *frame) bool {
 
 // New returns an empty Container.
 func New() *Container {
-	return &Container{reg: &registry{services: make(map[string]*service)}}
+	return &Container{reg: &registry{
+		byType: make(map[reflect.Type]*service),
+		byName: make(map[string]*service),
+		labels: make(map[string]int),
+	}}
 }
 
 // Provide registers build as the provider of the default service of type T.
 // See [Key.Provide].
 func (c *Container) Provide[T any](build func(*Container) (T, error)) {
-	DefaultKey[T]().Provide(c, build)
+	provide(c, typeID[T](), build)
 }
 
 // Supply registers value as the default service of type T. See [Key.Supply].
 func (c *Container) Supply[T any](value T) {
-	DefaultKey[T]().Supply(c, value)
+	supply(c, typeID[T](), value)
 }
 
 // Resolve returns the default service of type T, as in c.Resolve[*sql.DB]().
 // See [Key.Resolve].
 func (c *Container) Resolve[T any]() (T, error) {
-	return DefaultKey[T]().Resolve(c)
+	return resolve[T](c, typeID[T]())
 }
 
 // MustResolve is like Resolve but panics on error.
@@ -122,27 +137,67 @@ func (c *Container) Need[T any]() T {
 	return DefaultKey[T]().Need(c)
 }
 
-func (r *registry) add(name string, s *service) {
+func (r *registry) add(s *service) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok := r.services[name]; ok {
-		panic(fmt.Sprintf("ioc: service %q already registered", name))
+	if r.get(s.id) != nil {
+		panic(fmt.Sprintf("ioc: service %q already registered", r.label(s.id)))
 	}
-	s.name = name
-	r.services[name] = s
+	if s.id.typ != nil {
+		r.byType[s.id.typ] = s
+	} else {
+		r.byName[s.id.name] = s
+	}
+	r.labels[s.id.plain()]++
+}
+
+// plain returns the name of a named key, or the name of the type of a default
+// key, such as "*sql.DB".
+func (k id) plain() string {
+	if k.typ == nil {
+		return k.name
+	}
+	return k.typ.String()
+}
+
+// label returns the name under which k is shown: its plain name, or for a
+// default key whose plain name another registration shares, the type name
+// with its import path, such as "*text/template.Template". r.mu must be
+// held.
+func (r *registry) label(k id) string {
+	if k.typ != nil && r.labels[k.plain()] > 1 {
+		return qualified(k.typ)
+	}
+	return k.plain()
+}
+
+// route renders a resolution chain. r.mu must be held.
+func (r *registry) route(chain ...[]*service) string {
+	var names []string
+	for _, services := range chain {
+		for _, s := range services {
+			names = append(names, r.label(s.id))
+		}
+	}
+	return strings.Join(names, " -> ")
+}
+
+// labelOf is label for callers that do not hold r.mu.
+func (r *registry) labelOf(k id) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.label(k)
 }
 
 // wait records that frame f is about to wait for the lock of s. If the build
 // holding s needs, directly or through the builds it waits for, a frame that
 // cannot finish before f, the builds would wait for each other forever; wait
 // reports that cycle as ErrCycle instead. path is the resolution path of f.
-func (r *registry) wait(f *frame, s *service, path []string) error {
+func (r *registry) wait(f *frame, s *service, path []*service) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if route, ok := r.cycle(f, s, make(map[*service]bool)); ok {
-		names := append(slices.Clip(path), s.name)
-		names = append(names, coll.Map(route, func(t *service) string { return t.name })...)
-		return fmt.Errorf("%w: %s", ErrCycle, strings.Join(names, " -> "))
+		return fmt.Errorf("%w: %s", ErrCycle, r.route(path, []*service{s}, route))
 	}
 	for a := f; a != nil; a = a.parent {
 		if a.waits == nil {
@@ -201,19 +256,27 @@ func (r *registry) release(s *service) {
 	r.mu.Unlock()
 }
 
-func (r *registry) lookup(name string) *service {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.services[name]
+// get returns the service under k or nil. r.mu must be held.
+func (r *registry) get(k id) *service {
+	if k.typ != nil {
+		return r.byType[k.typ]
+	}
+	return r.byName[k.name]
 }
 
-func (c *Container) resolve(name string) (any, error) {
-	if slices.Contains(c.path, name) {
-		return nil, fmt.Errorf("%w: %s -> %s", ErrCycle, strings.Join(c.path, " -> "), name)
-	}
-	s := c.reg.lookup(name)
+func (r *registry) lookup(k id) *service {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.get(k)
+}
+
+func (c *Container) resolve(k id) (any, error) {
+	s := c.reg.lookup(k)
 	if s == nil {
-		return nil, fmt.Errorf("%w: %q", ErrNotFound, name)
+		return nil, fmt.Errorf("%w: %q", ErrNotFound, c.reg.labelOf(k))
+	}
+	if slices.Contains(c.path, s) {
+		return nil, fmt.Errorf("%w: %s", ErrCycle, c.reg.routeOf(c.path, []*service{s}))
 	}
 
 	// The lock is free unless another build is checking or building s, so
@@ -237,18 +300,25 @@ func (c *Container) resolve(name string) (any, error) {
 	}
 	f := c.reg.claim(s, c.frame)
 	defer c.reg.release(s) // before the deferred unlock, so waiters never see a stale owner
-	v, err := build(s, &Container{reg: c.reg, path: append(slices.Clip(c.path), name), frame: f})
+	v, err := build(s, &Container{reg: c.reg, path: append(slices.Clip(c.path), s), frame: f})
 	if err != nil {
 		if errors.Is(err, ErrCycle) {
 			return nil, err
 		}
-		return nil, fmt.Errorf("ioc: build %q: %w", name, err)
+		return nil, fmt.Errorf("ioc: build %q: %w", c.reg.labelOf(s.id), err)
 	}
 	s.value = fp.Some(v)
 	c.reg.mu.Lock()
-	c.reg.order = append(c.reg.order, name)
+	c.reg.order = append(c.reg.order, s)
 	c.reg.mu.Unlock()
 	return v, nil
+}
+
+// routeOf is route for callers that do not hold r.mu.
+func (r *registry) routeOf(chain ...[]*service) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.route(chain...)
 }
 
 // needFailure is the panic value with which Need ends a provider. It holds
@@ -280,18 +350,31 @@ func build(s *service, c *Container) (v any, err error) {
 	return s.build(c)
 }
 
-// Registered returns the names of all registered services, sorted.
+// Registered returns the names of all registered services, sorted. A
+// service registered with a Key is named by the Key, and one registered by
+// type by the type's name, such as "*sql.DB"; when two types of the same name
+// from different packages are registered, both are named with their import
+// paths, such as "*text/template.Template".
 func (c *Container) Registered() []string {
 	c.reg.mu.Lock()
 	defer c.reg.mu.Unlock()
-	return slices.Sorted(maps.Keys(c.reg.services))
+	names := make([]string, 0, len(c.reg.byType)+len(c.reg.byName))
+	for _, s := range c.reg.byType {
+		names = append(names, c.reg.label(s.id))
+	}
+	for name := range c.reg.byName {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
 }
 
-// Built returns the names of the built services in build order.
+// Built returns the names of the built services in build order, named as
+// in Registered.
 func (c *Container) Built() []string {
 	c.reg.mu.Lock()
 	defer c.reg.mu.Unlock()
-	return slices.Clone(c.reg.order)
+	return coll.Map(c.reg.order, func(s *service) string { return c.reg.label(s.id) })
 }
 
 // Check calls Check on every built service that implements Checker and
@@ -317,15 +400,14 @@ func (c *Container) Close(ctx context.Context) error {
 	c.reg.mu.Unlock()
 
 	var errs []error
-	for _, name := range slices.Backward(order) {
-		s := c.reg.lookup(name)
+	for _, s := range slices.Backward(order) {
 		s.mu.Lock()
 		v := s.value.OrZero()
 		s.value = fp.None[any]()
 		s.mu.Unlock()
 
 		if err := closeService(ctx, v); err != nil {
-			errs = append(errs, fmt.Errorf("ioc: close %q: %w", name, err))
+			errs = append(errs, fmt.Errorf("ioc: close %q: %w", c.reg.labelOf(s.id), err))
 		}
 	}
 	return errors.Join(errs...)
@@ -343,17 +425,42 @@ func closeService(ctx context.Context, v any) error {
 	return nil
 }
 
+// qualified returns the name of t with the import paths of the named types
+// it is made of, such as "*text/template.Template" or
+// "[]*text/template.Template", to tell apart types whose names are equal.
+func qualified(t reflect.Type) string {
+	if t.Name() != "" {
+		if t.PkgPath() == "" {
+			return t.String()
+		}
+		return t.PkgPath() + "." + t.Name()
+	}
+	switch t.Kind() {
+	case reflect.Pointer:
+		return "*" + qualified(t.Elem())
+	case reflect.Slice:
+		return "[]" + qualified(t.Elem())
+	case reflect.Array:
+		return "[" + strconv.Itoa(t.Len()) + "]" + qualified(t.Elem())
+	case reflect.Map:
+		return "map[" + qualified(t.Key()) + "]" + qualified(t.Elem())
+	}
+	return t.String()
+}
+
 // builtServices returns a snapshot of the built services by name.
 func (c *Container) builtServices() map[string]any {
-	names := c.Built()
-	result := make(map[string]any, len(names))
-	for _, name := range names {
-		s := c.reg.lookup(name)
+	c.reg.mu.Lock()
+	order := slices.Clone(c.reg.order)
+	c.reg.mu.Unlock()
+	result := make(map[string]any, len(order))
+	for _, s := range order {
 		s.mu.Lock()
-		if value, ok := s.value.Get(); ok {
-			result[name] = value
-		}
+		value, ok := s.value.Get()
 		s.mu.Unlock()
+		if ok {
+			result[c.reg.labelOf(s.id)] = value
+		}
 	}
 	return result
 }

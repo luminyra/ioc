@@ -11,6 +11,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Container.Need` and `Key.Need` take a dependency inside a provider without an error check: when the dependency fails to build, the provider stops and fails with that error.
 - The README explains what to register and what to build inside a provider.
 
+### Changed
+
+- **Breaking:** a default key identifies its service by type, not by the type's name, so types of the same name from different packages, such as `*text/template.Template` and `*html/template.Template`, are different services instead of colliding. Names shown by `Registered`, `Built`, `Check`, `Close` and errors stay as before, such as `"*sql.DB"`, except that two types sharing a name are both shown with their import paths. A `Key[T]` named after `T` is the default key of `T`, as before; a `Key` of another type with that name is no longer the same service.
+- Resolving a named `Key` takes a few nanoseconds more, since it compares the name with the name of its type.
+
+### Fixed
+
+- A type mismatch between two types whose names are equal but whose packages differ names both types with their import paths.
+
 ## [0.1.2] - 2026-12-09
 
 ### Changed

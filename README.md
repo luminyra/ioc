@@ -211,20 +211,20 @@ c.Provide(newOrderService)
 
 ## How it works
 
-- `Provide` and `Supply` register under `DefaultKey[T]()`, the type's name such as `"*sql.DB"`; a `Key[T]` registers under its own name. Lookups are by key, and the stored value is checked against `T`.
+- `Provide` and `Supply` register under `DefaultKey[T]()`, which identifies the service by the type itself and is named after it, such as `"*sql.DB"`; a `Key[T]` registers under its own name, and one named after `T` is the default key. Lookups are by key, and the stored value of a named key is checked against `T`. Two types of the same name from different packages, such as `*text/template.Template` and `*html/template.Template`, are different services; `Registered`, `Built`, `Check` and errors then name both with their import paths.
 - A provider receives a `*Container` that records the resolution path, which is how cycles are detected. Do not keep that value after the provider returns.
-- A `Container` is safe for concurrent use; concurrent resolutions of the same service build it once. A cycle is reported with `ErrCycle` even when it spans several goroutines, such as one resolving `a` (which needs `b`) while another resolves `b` (which needs `a`): before a resolution waits for a service that another one is building, it checks that the other is not, directly or through others, waiting for it. A provider may resolve its dependencies in parallel with the `Container` it received, as long as those goroutines finish before it returns. The check runs only when a resolution has to wait, so resolving a built service stays at about 12 ns with no allocations.
+- A `Container` is safe for concurrent use; concurrent resolutions of the same service build it once. A cycle is reported with `ErrCycle` even when it spans several goroutines, such as one resolving `a` (which needs `b`) while another resolves `b` (which needs `a`): before a resolution waits for a service that another one is building, it checks that the other is not, directly or through others, waiting for it. A provider may resolve its dependencies in parallel with the `Container` it received, as long as those goroutines finish before it returns. The check runs only when a resolution has to wait, so resolving a built service stays at about 16 ns with no allocations.
 - `Need` ends a provider by panicking with a value that only the build of that provider recovers, so it works however deeply providers nest, and any other panic passes through unchanged.
 - `Registered` and `Built` list service names, which helps when debugging wiring.
 
 ## Performance
 
-Measured with the benchmarks in this repository (`make bench`; Go 1.27.4, linux/arm64, 5 CPUs, median of 6 runs). Run them on your hardware for numbers that matter to you.
+Measured with the benchmarks in this repository (`make bench`; Go 1.27.3, darwin/arm64, Apple M4, median of 6 runs). Run them on your hardware for numbers that matter to you.
 
 | Operation | Time | Allocations |
 | --- | --- | --- |
-| `c.Resolve[*Config]()` on a built service | 14 ns | 0 |
-| `key.Resolve(c)` on a built service | 11 ns | 0 |
+| `c.Resolve[*Config]()` on a built service | 16 ns | 0 |
+| `key.Resolve(c)` on a built service | 19 ns | 0 |
 
 Resolving is a map lookup under a lock, cheap enough to call per request. Resolving once at startup and passing the service along is still the clearest design.
 

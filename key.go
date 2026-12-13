@@ -15,38 +15,45 @@ import (
 // Container's generic methods use the default key of T, DefaultKey[T]().
 type Key[T any] string
 
-// DefaultKey returns the key that Container's generic methods use for T: the
-// name of the type, such as "*sql.DB".
+// DefaultKey returns the key that Container's generic methods use for T,
+// named after the type, such as "*sql.DB". A default key identifies its
+// service by the type itself, so types of the same name from different
+// packages, such as *text/template.Template and *html/template.Template, are
+// different services; a Key[T] whose name is the name of T is the default
+// key of T.
 func DefaultKey[T any]() Key[T] {
 	return Key[T](reflect.TypeFor[T]().String())
 }
 
-// Provide registers build as the provider of the service under k. The service
-// is built on first resolution and then reused. A build error is returned to
-// the caller, and build runs again on the next resolution. Provide panics when
-// k is already registered.
-func (k Key[T]) Provide(c *Container, build func(*Container) (T, error)) {
-	c.reg.add(string(k), &service{build: func(c *Container) (any, error) { return build(c) }})
+// id returns the registration k names: the type T when k is its default key.
+func (k Key[T]) id() id {
+	if t := reflect.TypeFor[T](); string(k) == t.String() {
+		return id{typ: t}
+	}
+	return id{name: string(k)}
 }
 
-// Supply registers value as the already built service under k. Supply panics
-// when k is already registered.
-func (k Key[T]) Supply(c *Container, value T) {
-	c.reg.add(string(k), &service{
+func typeID[T any]() id { return id{typ: reflect.TypeFor[T]()} }
+
+func provide[T any](c *Container, k id, build func(*Container) (T, error)) {
+	c.reg.add(&service{id: k, build: func(c *Container) (any, error) { return build(c) }})
+}
+
+func supply[T any](c *Container, k id, value T) {
+	s := &service{
+		id:    k,
 		build: func(*Container) (any, error) { return value, nil },
 		value: fp.Some[any](value),
-	})
+	}
+	c.reg.add(s)
 	c.reg.mu.Lock()
-	c.reg.order = append(c.reg.order, string(k))
+	c.reg.order = append(c.reg.order, s)
 	c.reg.mu.Unlock()
 }
 
-// Resolve returns the service under k, building it and its dependencies on
-// first use. Errors wrap ErrNotFound, ErrCycle, ErrTypeMismatch or the
-// provider's error.
-func (k Key[T]) Resolve(c *Container) (T, error) {
+func resolve[T any](c *Container, k id) (T, error) {
 	var zero T
-	v, err := c.resolve(string(k))
+	v, err := c.resolve(k)
 	if err != nil {
 		return zero, err
 	}
@@ -55,9 +62,35 @@ func (k Key[T]) Resolve(c *Container) (T, error) {
 	}
 	typed, ok := v.(T)
 	if !ok {
-		return zero, fmt.Errorf("%w: service %q is %T, not %s", ErrTypeMismatch, string(k), v, reflect.TypeFor[T]())
+		got, want := reflect.TypeOf(v), reflect.TypeFor[T]()
+		if got.String() == want.String() {
+			// Types from different packages can share a name.
+			return zero, fmt.Errorf("%w: service %q is %s, not %s", ErrTypeMismatch, k.plain(), qualified(got), qualified(want))
+		}
+		return zero, fmt.Errorf("%w: service %q is %T, not %s", ErrTypeMismatch, k.plain(), v, want)
 	}
 	return typed, nil
+}
+
+// Provide registers build as the provider of the service under k. The service
+// is built on first resolution and then reused. A build error is returned to
+// the caller, and build runs again on the next resolution. Provide panics when
+// k is already registered.
+func (k Key[T]) Provide(c *Container, build func(*Container) (T, error)) {
+	provide(c, k.id(), build)
+}
+
+// Supply registers value as the already built service under k. Supply panics
+// when k is already registered.
+func (k Key[T]) Supply(c *Container, value T) {
+	supply(c, k.id(), value)
+}
+
+// Resolve returns the service under k, building it and its dependencies on
+// first use. Errors wrap ErrNotFound, ErrCycle, ErrTypeMismatch or the
+// provider's error.
+func (k Key[T]) Resolve(c *Container) (T, error) {
+	return resolve[T](c, k.id())
 }
 
 // MustResolve is like Resolve but panics on error. Use it where a missing
