@@ -117,7 +117,7 @@ c.Provide(newDB)         // func(*ioc.Container) (*DB, error), built on first Re
 c.Provide(newHTTPServer) // dependencies are resolved inside the provider
 ```
 
-Whoever creates a value closes it. The container closes what its providers build and what you `Adopt`; a value you `Supply` stays yours, so close it yourself, after the container. `Check` checks supplied values all the same.
+Whoever creates a value closes it. The container closes what its providers build and what you `Adopt`; a value you `Supply` stays yours, so close it yourself, after the container. `Check` and `Probe` check supplied values all the same.
 
 Registering the same type twice panics, because it is always a wiring mistake.
 
@@ -193,7 +193,13 @@ for name, err := range c.Check(ctx) { // services that implement ioc.Checker
 }
 ```
 
-`Check` checks a service registered under several keys once and reports a panicking `Check` as a failure.
+`Probe` runs the same checks concurrently and joins the failures, each naming its service, so it plugs straight into a readiness check such as [srv](https://pkg.go.dev/github.com/luminyra/srv)'s:
+
+```go
+app.Check("ioc", c.Probe) // "ioc: check \"*sql.DB\": connection refused"
+```
+
+Both check a service registered under several keys once and report a panicking `Check` as a failure.
 
 ### Handle wiring errors
 
@@ -244,7 +250,7 @@ Resolving is a map lookup under a lock, cheap enough to call per request. Resolv
 | Register | `Container.Provide`, `Container.Supply`, `Container.Adopt`, `Key.Provide`, `Key.Supply`, `Key.Adopt` |
 | Resolve | `Container.Resolve`, `Container.MustResolve`, `Key.Resolve`, `Key.MustResolve`, `DefaultKey` |
 | Take dependencies in a provider | `Container.Need`, `Key.Need` |
-| Lifecycle | `Container.Close`, `Container.Check`, `Closer`, `Checker` |
+| Lifecycle | `Container.Close`, `Container.Check`, `Container.Probe`, `Closer`, `Checker` |
 | Introspect | `Container.Registered`, `Container.Built` |
 | Errors | `ErrNotFound`, `ErrCycle`, `ErrTypeMismatch` |
 

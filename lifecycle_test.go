@@ -62,6 +62,9 @@ func TestCloseOnceUnderSeveralKeys(t *testing.T) {
 	if p.checks.Load() != 1 || len(health) != 1 || health["*ioc.pool"] != nil {
 		t.Fatalf("Check = %v after %d checks", health, p.checks.Load())
 	}
+	if err := c.Probe(t.Context()); err != nil || p.checks.Load() != 2 {
+		t.Fatalf("Probe = %v after %d checks", err, p.checks.Load())
+	}
 
 	if err := c.Close(t.Context()); err != nil {
 		t.Fatalf("Close = %v", err)
@@ -146,6 +149,55 @@ func TestCloseStopsWaitingWhenContextEnds(t *testing.T) {
 	case <-closed:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the service after the stuck one was not closed")
+	}
+}
+
+type checkFunc func(context.Context) error
+
+func (f checkFunc) Check(ctx context.Context) error { return f(ctx) }
+
+func TestProbe(t *testing.T) {
+	c := New()
+	if err := c.Probe(t.Context()); err != nil {
+		t.Fatalf("Probe on an empty container = %v", err)
+	}
+	down := errors.New("down")
+	Key[Checker]("db").Supply(c, checkFunc(func(context.Context) error { return down }))
+	Key[Checker]("cache").Supply(c, checkFunc(func(context.Context) error { panic("boom") }))
+	Key[Checker]("mail").Supply(c, checkFunc(func(context.Context) error { return nil }))
+	err := c.Probe(t.Context())
+	if !errors.Is(err, down) || !strings.Contains(err.Error(), `ioc: check "db": down`) ||
+		!strings.Contains(err.Error(), `ioc: check "cache": panic: boom`) || strings.Contains(err.Error(), "mail") {
+		t.Fatalf("Probe = %v", err)
+	}
+	health := c.Check(t.Context())
+	if len(health) != 3 || health["db"] != down || health["mail"] != nil ||
+		health["cache"] == nil || !strings.HasPrefix(health["cache"].Error(), "panic: boom") {
+		t.Fatalf("Check = %v", health)
+	}
+}
+
+func TestProbeRunsChecksConcurrently(t *testing.T) {
+	c := New()
+	both := make(chan struct{})
+	var arrived atomic.Int32
+	wait := checkFunc(func(ctx context.Context) error {
+		if arrived.Add(1) == 2 {
+			close(both)
+		}
+		select {
+		case <-both:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	Key[Checker]("a").Supply(c, wait)
+	Key[Checker]("b").Supply(c, wait)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := c.Probe(ctx); err != nil {
+		t.Fatalf("Probe = %v", err)
 	}
 }
 
@@ -288,8 +340,8 @@ func TestSupplyStaysWithTheCaller(t *testing.T) {
 	c.MustResolve[store]()
 	c.MustResolve[*cache]()
 
-	if health := c.Check(t.Context()); len(health) != 1 || supplied.checks.Load() != 1 {
-		t.Fatalf("Check = %v after %d checks of the supplied pool", health, supplied.checks.Load())
+	if err := c.Probe(t.Context()); err != nil || supplied.checks.Load() != 1 {
+		t.Fatalf("Probe = %v after %d checks of the supplied pool", err, supplied.checks.Load())
 	}
 	if err := c.Close(t.Context()); err != nil {
 		t.Fatal(err)

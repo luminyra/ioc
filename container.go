@@ -473,7 +473,8 @@ func (c *Container) Built() []string {
 // after another, and returns the results by service name. A service built
 // under several keys, such as a pool also provided as an interface, is
 // checked once, under the key it was first built for. A panicking Check is
-// reported as that service's error.
+// reported as that service's error. Use Probe to run the checks
+// concurrently and get one error.
 func (c *Container) Check(ctx context.Context) map[string]error {
 	result := make(map[string]error)
 	for _, svc := range c.builtServices() {
@@ -482,6 +483,33 @@ func (c *Container) Check(ctx context.Context) map[string]error {
 		}
 	}
 	return result
+}
+
+// Probe calls Check on every built service that implements Checker,
+// concurrently, and joins the failures, each wrapped with the service name
+// as in "ioc: check \"*sql.DB\": ...". It returns nil when every check
+// passes, so it fits a readiness check such as srv's App.Check:
+//
+//	app.Check("ioc", c.Probe)
+//
+// Like Check, Probe checks a service built under several keys once and
+// reports a panicking Check as an error.
+func (c *Container) Probe(ctx context.Context) error {
+	services := slices.DeleteFunc(c.builtServices(), func(svc builtService) bool {
+		_, ok := svc.value.(Checker)
+		return !ok
+	})
+	failures := make([]error, len(services))
+	var wg sync.WaitGroup
+	for i, svc := range services {
+		wg.Go(func() {
+			if err := protect(func() error { return svc.value.(Checker).Check(ctx) }); err != nil {
+				failures[i] = fmt.Errorf("ioc: check %q: %w", svc.name, err)
+			}
+		})
+	}
+	wg.Wait()
+	return errors.Join(failures...)
 }
 
 // Close releases the built services in reverse build order, so a service is
