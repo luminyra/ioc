@@ -28,6 +28,10 @@ var (
 
 	// ErrTypeMismatch reports that a service is not of the requested type.
 	ErrTypeMismatch = errors.New("ioc: type mismatch")
+
+	// ErrClosed reports a resolution after Close on a Container created
+	// with FinalClose.
+	ErrClosed = errors.New("ioc: container closed")
 )
 
 // Checker is implemented by services that report their health on
@@ -72,6 +76,8 @@ type registry struct {
 	byName map[string]*service       // named keys
 	labels map[string]int            // registrations by plain label, to tell equal labels apart
 	order  []*service                // services in build completion order
+	final  bool                      // Close ends the Container, see FinalClose
+	closed bool
 }
 
 type service struct {
@@ -105,13 +111,28 @@ func (f *frame) contains(d *frame) bool {
 	return false
 }
 
+// Option configures a Container in New.
+type Option func(*Container)
+
+// FinalClose makes Close final: after Close, every resolution fails with
+// ErrClosed, and a build that was still running when Close began is closed
+// as soon as it finishes. By default, a Container can be used again after
+// Close, building its services anew.
+func FinalClose() Option {
+	return func(c *Container) { c.reg.final = true }
+}
+
 // New returns an empty Container.
-func New() *Container {
-	return &Container{reg: &registry{
+func New(options ...Option) *Container {
+	c := &Container{reg: &registry{
 		byType: make(map[reflect.Type]*service),
 		byName: make(map[string]*service),
 		labels: make(map[string]int),
 	}}
+	for _, option := range options {
+		option(c)
+	}
+	return c
 }
 
 // Provide registers build as the provider of the default service of type T.
@@ -284,16 +305,24 @@ func (r *registry) get(k id) *service {
 	return r.byName[k.name]
 }
 
-func (r *registry) lookup(k id) *service {
+// lookup returns the service under k, or the error for resolving it.
+func (r *registry) lookup(k id) (*service, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.get(k)
+	if r.closed {
+		return nil, ErrClosed
+	}
+	s := r.get(k)
+	if s == nil {
+		return nil, fmt.Errorf("%w: %q", ErrNotFound, r.label(k))
+	}
+	return s, nil
 }
 
 func (c *Container) resolve(k id) (any, error) {
-	s := c.reg.lookup(k)
-	if s == nil {
-		return nil, fmt.Errorf("%w: %q", ErrNotFound, c.reg.labelOf(k))
+	s, err := c.reg.lookup(k)
+	if err != nil {
+		return nil, err
 	}
 	if slices.Contains(c.path, s) {
 		return nil, fmt.Errorf("%w: %s", ErrCycle, c.reg.routeOf(c.path, []*service{s}))
@@ -310,16 +339,12 @@ func (c *Container) resolve(k id) (any, error) {
 	defer c.reg.release(s) // before the deferred unlock, so waiters never see a stale owner
 	v, err := build(s, &Container{reg: c.reg, path: append(slices.Clip(c.path), s), frame: f})
 	if err != nil {
-		if errors.Is(err, ErrCycle) {
-			return nil, err
+		if !errors.Is(err, ErrCycle) && !errors.Is(err, ErrClosed) {
+			err = fmt.Errorf("ioc: build %q: %w", c.reg.labelOf(s.id), err)
 		}
-		return nil, fmt.Errorf("ioc: build %q: %w", c.reg.labelOf(s.id), err)
+		return nil, err
 	}
-	s.value = fp.Some(v)
-	c.reg.mu.Lock()
-	c.reg.order = append(c.reg.order, s)
-	c.reg.mu.Unlock()
-	return v, nil
+	return c.reg.record(s, v)
 }
 
 // lock locks s for checking or building it, or reports the cycle that
@@ -351,6 +376,23 @@ func (c *Container) lock(s *service) error {
 		c.reg.unwait(c.frame, s)
 	}
 	return nil
+}
+
+// record stores v, just built, as the value of s, whose lock is held.
+func (r *registry) record(s *service, v any) (any, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		// Close has already taken the services to close: nobody would
+		// close this one.
+		if s.owned {
+			go protect(func() error { return closeService(context.Background(), v) })
+		}
+		return nil, ErrClosed
+	}
+	s.value = fp.Some(v)
+	r.order = append(r.order, s)
+	return v, nil
 }
 
 // routeOf is route for callers that do not hold r.mu.
@@ -446,7 +488,8 @@ func (c *Container) Check(ctx context.Context) map[string]error {
 // closed before the services it depends on. It closes the services built by
 // providers and the values handed over with Adopt, but not the values
 // registered with Supply, which stay with the caller who created them. Every
-// service is then reset, so a later Resolve builds it again. Errors are joined and wrapped with
+// service is then reset, so a later Resolve builds it again, unless the
+// Container was created with FinalClose. Errors are joined and wrapped with
 // the service name. Close makes a Container itself a Closer.
 //
 // A service registered under several keys, such as a pool also provided as
@@ -461,6 +504,7 @@ func (c *Container) Close(ctx context.Context) error {
 	c.reg.mu.Lock()
 	order := c.reg.order
 	c.reg.order = nil
+	c.reg.closed = c.reg.final
 	c.reg.mu.Unlock()
 
 	values := make([]any, len(order))

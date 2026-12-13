@@ -97,8 +97,8 @@ func (k Key[T]) Adopt(c *Container, value T) {
 }
 
 // Resolve returns the service under k, building it and its dependencies on
-// first use. Errors wrap ErrNotFound, ErrCycle, ErrTypeMismatch or the
-// provider's error.
+// first use. Errors wrap ErrNotFound, ErrCycle, ErrTypeMismatch, ErrClosed or
+// the provider's error.
 func (k Key[T]) Resolve(c *Container) (T, error) {
 	return resolve[T](c, k.id())
 }

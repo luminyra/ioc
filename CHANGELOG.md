@@ -11,6 +11,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Container.Need` and `Key.Need` take a dependency inside a provider without an error check: when the dependency fails to build, the provider stops and fails with that error.
 - The README explains what to register and what to build inside a provider.
 - `Container.Adopt` and `Key.Adopt` register a ready value and hand it to the container, which closes it on `Close`.
+- `FinalClose`, an option for `New`, makes `Close` final: later resolutions fail with the new `ErrClosed`, and a build still running when `Close` began is closed when it finishes. `New` now takes options; `ioc.New()` is unchanged.
 
 ### Changed
 

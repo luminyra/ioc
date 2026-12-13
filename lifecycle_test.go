@@ -298,3 +298,56 @@ func TestSupplyStaysWithTheCaller(t *testing.T) {
 		t.Fatalf("closed %v, supplied pool closed %d times", log, supplied.closed.Load())
 	}
 }
+
+func TestFinalClose(t *testing.T) {
+	var log []string
+	c := New(FinalClose())
+	c.Supply(&config{})
+	c.Provide(func(*Container) (*cache, error) { return &cache{log: &log}, nil })
+	c.MustResolve[*cache]()
+	if err := c.Close(t.Context()); err != nil || !slices.Equal(log, []string{"cache"}) {
+		t.Fatalf("Close = %v, closed %v", err, log)
+	}
+	if _, err := c.Resolve[*cache](); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Resolve after Close = %v", err)
+	}
+	if _, err := c.Resolve[*config](); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Resolve of a supplied value after Close = %v", err)
+	}
+	if err := c.Close(t.Context()); err != nil {
+		t.Fatalf("second Close = %v", err)
+	}
+}
+
+func TestFinalCloseDuringBuild(t *testing.T) {
+	c := New(FinalClose())
+	building, release := make(chan struct{}), make(chan struct{})
+	closed := make(chan struct{})
+	c.Provide(func(*Container) (io.Closer, error) {
+		close(building)
+		<-release
+		return closeFunc(func() error { close(closed); return nil }), nil
+	})
+	c.Provide(func(c *Container) (*config, error) {
+		c.Need[io.Closer]()
+		return &config{}, nil
+	})
+	resolved := make(chan error, 1)
+	go func() {
+		_, err := c.Resolve[*config]()
+		resolved <- err
+	}()
+	<-building
+	if err := c.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-resolved; !errors.Is(err, ErrClosed) || strings.Contains(err.Error(), "build") {
+		t.Fatalf("Resolve finishing after Close = %v", err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the service built after Close was not closed")
+	}
+}

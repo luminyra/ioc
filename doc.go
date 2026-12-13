@@ -40,7 +40,7 @@
 // [Container.Supply], which stay with their creator. [Container.Check] reports
 // the health of the services that implement [Checker], supplied ones
 // included. A service registered under several
-// keys is closed and checked once.
+// keys is closed and checked once. [FinalClose] makes Close final.
 //
 // # Concurrency
 //
