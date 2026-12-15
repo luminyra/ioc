@@ -1,4 +1,4 @@
-<img align="right" src="https://images.luminyra.dev/luminyra/github/ioc/logo.webp" alt="An amber joint aligned with its matching indigo socket." width="96" height="96">
+<img align="right" src="https://images.luminyra.dev/luminyra/github/ioc/logo-v5.webp" alt="Two wooden pieces with matching dovetail joints." width="96" height="96">
 
 # ioc
 
