@@ -8,13 +8,13 @@ import (
 	"io"
 	"reflect"
 	"runtime"
-	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/luminyra/coll"
+	"github.com/luminyra/conc"
 	"github.com/luminyra/fp"
 )
 
@@ -453,7 +453,7 @@ func (r *registry) record(s *service, v any) (any, error) {
 		// Close has already taken the services to close: nobody would
 		// close this one.
 		if s.owned {
-			go protect(func() error { return closeService(context.Background(), v) })
+			go conc.Protect(func() error { return closeService(context.Background(), v) })
 		}
 		return nil, ErrClosed
 	}
@@ -546,7 +546,7 @@ func (c *Container) Check(ctx context.Context) error {
 	var wg sync.WaitGroup
 	for i, svc := range services {
 		wg.Go(func() {
-			if err := protect(func() error { return svc.value.(Checker).Check(ctx) }); err != nil {
+			if err := conc.Protect(func() error { return svc.value.(Checker).Check(ctx) }); err != nil {
 				failures[i] = fmt.Errorf("ioc: check %q: %w", svc.name, err)
 			}
 		})
@@ -566,10 +566,11 @@ func (c *Container) Check(ctx context.Context) error {
 // A service registered under several keys, such as a pool also provided as
 // an interface, is closed once, in the place of its first build, and not at
 // all when one of the keys has it from Supply. A panicking close is reported
-// as that service's error, and the other services are still closed. Close
-// waits for each service until ctx ends. Once it has ended, Close no longer
-// waits: it reports ctx.Err() for each service that has not finished
-// closing, still asks the remaining services to close, and returns, leaving
+// as that service's error, a *[conc.Panic], and the other services are still
+// closed. Close waits for each service until ctx ends. Once it has ended,
+// Close no longer waits: it reports context.Cause(ctx), which is ctx.Err()
+// unless ctx was canceled with a cause, for each service that has not
+// finished closing, still asks the remaining services to close, and returns, leaving
 // the unfinished closes running.
 func (c *Container) Close(ctx context.Context) error {
 	c.reg.mu.Lock()
@@ -611,27 +612,18 @@ func (c *Container) Close(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// closeBounded closes v and waits for it until ctx ends. The buffered result
-// lets the close finish after Close has stopped waiting.
+// closeBounded closes v and waits for it until ctx ends, leaving the close
+// running in the background after that.
 func closeBounded(ctx context.Context, v any) error {
 	switch v.(type) {
 	case Closer, shutdowner, io.Closer:
 	default:
 		return nil
 	}
-	result := make(chan error, 1)
-	go func() { result <- protect(func() error { return closeService(ctx, v) }) }()
-	select {
-	case err := <-result:
-		return err
-	case <-ctx.Done():
-	}
-	select {
-	case err := <-result:
-		return err
-	default:
-		return ctx.Err()
-	}
+	_, err := conc.Bounded(ctx, 0, func(context.Context) (struct{}, error) {
+		return struct{}{}, closeService(ctx, v)
+	})
+	return err
 }
 
 func closeService(ctx context.Context, v any) error {
@@ -661,20 +653,6 @@ func identity(v any) (any, bool) {
 		return v, true
 	}
 	return nil, false
-}
-
-// protect calls call and turns a panic into an error that keeps the stack.
-func protect(call func() error) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			if cause, ok := r.(error); ok {
-				err = fmt.Errorf("panic: %w\n\n%s", cause, debug.Stack())
-			} else {
-				err = fmt.Errorf("panic: %v\n\n%s", r, debug.Stack())
-			}
-		}
-	}()
-	return call()
 }
 
 // qualified returns the name of t with the import paths of the named types

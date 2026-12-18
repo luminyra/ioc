@@ -12,6 +12,8 @@ import (
 	"testing"
 	texttemplate "text/template"
 	"time"
+
+	"github.com/luminyra/conc"
 )
 
 // store is the interface a pool is often also registered under.
@@ -104,8 +106,11 @@ func TestCloseRecoversPanics(t *testing.T) {
 	c.Adopt(&cache{log: &log})
 	Key[io.Closer]("bad").Adopt(c, closeFunc(func() error { panic("boom") }))
 	err := c.Close(t.Context())
-	if err == nil || !strings.HasPrefix(err.Error(), `ioc: close "bad": panic: boom`) {
+	if err == nil || !strings.HasPrefix(err.Error(), `ioc: close "bad": conc: task panicked: boom`) {
 		t.Fatalf("Close = %v", err)
+	}
+	if p, ok := errors.AsType[*conc.Panic](err); !ok || p.Value != "boom" {
+		t.Fatalf("Close = %v, want a *conc.Panic", err)
 	}
 	if !strings.Contains(err.Error(), "lifecycle_test.go") {
 		t.Errorf("panic error has no stack: %v", err)
@@ -163,7 +168,7 @@ func TestCheck(t *testing.T) {
 	Key[Checker]("mail").Supply(c, checkFunc(func(context.Context) error { return nil }))
 	err := c.Check(t.Context())
 	if !errors.Is(err, down) || !strings.Contains(err.Error(), `ioc: check "db": down`) ||
-		!strings.Contains(err.Error(), `ioc: check "cache": panic: boom`) || strings.Contains(err.Error(), "mail") {
+		!strings.Contains(err.Error(), `ioc: check "cache": conc: task panicked: boom`) || strings.Contains(err.Error(), "mail") {
 		t.Fatalf("Check = %v", err)
 	}
 	// The failures come in build order, one per failing service.

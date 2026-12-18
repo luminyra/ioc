@@ -181,7 +181,7 @@ if err := c.Close(ctx); err != nil {
 
 A service is closed if it has `Close(ctx) error` (`ioc.Closer`), `Shutdown(ctx) error` like `*http.Server`, or `Close() error` (`io.Closer`). After `Close`, services are rebuilt on the next `Resolve`. Create the container with `ioc.New(ioc.FinalClose())` to make `Close` final instead: every later resolution fails with `ioc.ErrClosed`, so a request handler still running after shutdown cannot open a pool nobody will close.
 
-A service registered under several keys, such as a pool that is also provided as the interface its users resolve, is closed once, in the place of its first build, and not at all if it was supplied. A panicking close is reported as that service's error and the others are still closed. `Close` waits for each service until `ctx` ends; after that it reports `context.DeadlineExceeded` for every service that has not finished closing, still asks the remaining ones to close, and returns without waiting for them.
+A service registered under several keys, such as a pool that is also provided as the interface its users resolve, is closed once, in the place of its first build, and not at all if it was supplied. A panicking close is reported as that service's error, a `*conc.Panic` with the panic value and stack, and the others are still closed. `Close` waits for each service until `ctx` ends; after that it reports `context.Cause(ctx)`, such as `context.DeadlineExceeded`, for every service that has not finished closing, still asks the remaining ones to close, and returns without waiting for them.
 
 ### Report health
 

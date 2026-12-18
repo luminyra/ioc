@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- A panicking `Close` or `Check` is now reported as a `*conc.Panic` from `github.com/luminyra/conc` v0.5.0, which keeps the panic value and stack and unwraps a panicked error. Its text changes from `panic: <value>` to `conc: task panicked: <value>`, as in `ioc: close "db": conc: task panicked: boom`. Use `errors.AsType[*conc.Panic]` or `errors.As` to recognize it.
+- `Container.Close` reports `context.Cause(ctx)` instead of `ctx.Err()` for a service that has not finished closing when `ctx` ends; they differ only for a context canceled with a cause. A close that calls `runtime.Goexit` is reported as `conc.ErrGoexit` instead of keeping `Close` waiting until `ctx` ends.
+
 ## [0.3.0] - 2026-12-18
 
 Released as `v0.3.0`.
