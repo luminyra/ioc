@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
 
 	"github.com/luminyra/ioc"
 )
@@ -100,17 +98,10 @@ func ExampleContainer_Check() {
 	ioc.Key[*OrderDB]("orders.primary").Supply(c, &OrderDB{})
 	ioc.Key[*OrderDB]("orders.replica").Supply(c, &OrderDB{offline: true})
 
-	health := c.Check(context.Background())
-	for _, name := range slices.Sorted(maps.Keys(health)) {
-		if err := health[name]; err != nil {
-			fmt.Println(name, err)
-		} else {
-			fmt.Println(name, "ok")
-		}
-	}
+	err := c.Check(context.Background())
+	fmt.Println(err)
 	// Output:
-	// orders.primary ok
-	// orders.replica connection lost
+	// ioc: check "orders.replica": connection lost
 }
 
 func ExampleKey_errors() {

@@ -117,7 +117,7 @@ c.Provide(newDB)         // func(*ioc.Container) (*DB, error), built on first Re
 c.Provide(newHTTPServer) // dependencies are resolved inside the provider
 ```
 
-Whoever creates a value closes it. The container closes what its providers build and what you `Adopt`; a value you `Supply` stays yours, so close it yourself, after the container. `Check` and `Probe` check supplied values all the same.
+Whoever creates a value closes it. The container closes what its providers build and what you `Adopt`; a value you `Supply` stays yours, so close it yourself, after the container. `Check` checks supplied values all the same.
 
 Registering the same type twice panics, because it is always a wiring mistake.
 
@@ -185,21 +185,13 @@ A service registered under several keys, such as a pool that is also provided as
 
 ### Report health
 
-```go
-for name, err := range c.Check(ctx) { // services that implement ioc.Checker
-	if err != nil {
-		log.Printf("%s is unhealthy: %v", name, err)
-	}
-}
-```
-
-`Probe` runs the same checks concurrently and joins the failures, each naming its service, so it plugs straight into a readiness check such as [srv](https://pkg.go.dev/github.com/luminyra/srv)'s:
+`Check` runs the checks of the services that implement `ioc.Checker` concurrently and joins the failures, each naming its service, so a container plugs straight into a readiness check such as [srv](https://pkg.go.dev/github.com/luminyra/srv)'s:
 
 ```go
-app.Check("ioc", c.Probe) // "ioc: check \"*sql.DB\": connection refused"
+app.Check("ioc", c.Check) // "ioc: check \"*sql.DB\": connection refused"
 ```
 
-Both check a service registered under several keys once and report a panicking `Check` as a failure.
+It returns `nil` when every check passes, checks a service registered under several keys once, and reports a panicking `Check` as a failure. A `Container` is itself an `ioc.Checker`.
 
 ### Handle wiring errors
 
@@ -227,7 +219,8 @@ c.Provide(newOrderService)
 - `Provide`, `Supply` and `Adopt` register under `DefaultKey[T]()`, which identifies the service by the type itself and is named after it, such as `"*sql.DB"`; a `Key[T]` registers under its own name, and one named after `T` is the default key. Lookups are by key, and the stored value of a named key is checked against `T`. Two types of the same name from different packages, such as `*text/template.Template` and `*html/template.Template`, are different services; `Registered`, `Built`, `Check` and errors then name both with their import paths.
 - A provider receives a `*Container` that records the resolution path, which is how cycles are detected. Do not keep that value after the provider returns.
 - A `Container` is safe for concurrent use; concurrent resolutions of the same service build it once. A cycle is reported with `ErrCycle` even when it spans several goroutines, such as one resolving `a` (which needs `b`) while another resolves `b` (which needs `a`): before a resolution waits for a service that another one is building, it checks that the other is not, directly or through others, waiting for it. A provider may resolve its dependencies in parallel with the `Container` it received, as long as those goroutines finish before it returns. The check runs only when a resolution has to wait, so resolving a built service stays at about 16 ns with no allocations.
-- A provider that resolves with another `Container` than the one it received, such as a root `Container` captured in a closure, loses the resolution path. A cycle through it is still reported with `ErrCycle` instead of deadlocking, because a resolution never waits for a service that its own goroutine is building.
+- The `Container` a provider receives carries the chain of builds it runs in, and a resolution checks that chain before it waits, so a provider that needs, even from another goroutine, a service its own chain is building gets `ErrCycle`.
+- A provider that resolves with another `Container` than the one it received, such as a root `Container` captured in a closure, still gets `ErrCycle` for a cycle through it instead of deadlocking: a root resolution that has to wait or build joins the chain of the build running on its goroutine. Prefer the `Container` the provider receives all the same; a captured root `Container` used on a goroutine the provider starts is not tied to the build.
 - `Need` ends a provider by panicking with a value that only the build of that provider recovers, so it works however deeply providers nest, and any other panic passes through unchanged.
 - `Registered` and `Built` list service names, which helps when debugging wiring.
 
@@ -250,7 +243,7 @@ Resolving is a map lookup under a lock, cheap enough to call per request. Resolv
 | Register | `Container.Provide`, `Container.Supply`, `Container.Adopt`, `Key.Provide`, `Key.Supply`, `Key.Adopt` |
 | Resolve | `Container.Resolve`, `Container.MustResolve`, `Key.Resolve`, `Key.MustResolve`, `DefaultKey` |
 | Take dependencies in a provider | `Container.Need`, `Key.Need` |
-| Lifecycle | `Container.Close`, `Container.Check`, `Container.Probe`, `Closer`, `Checker` |
+| Lifecycle | `Container.Close`, `Container.Check`, `Closer`, `Checker` |
 | Introspect | `Container.Registered`, `Container.Built` |
 | Errors | `ErrNotFound`, `ErrCycle`, `ErrTypeMismatch` |
 

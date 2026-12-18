@@ -37,9 +37,9 @@
 // [net/http.Server.Shutdown], or [io.Closer], so a service is closed before
 // the services it depends on. It closes what providers built and values
 // handed over with [Container.Adopt], but not values registered with
-// [Container.Supply], which stay with their creator. [Container.Check] and
-// [Container.Probe] report the health of the services that implement
-// [Checker], supplied ones included. A service registered under several
+// [Container.Supply], which stay with their creator. [Container.Check]
+// checks the services that implement [Checker], supplied ones included,
+// concurrently and returns their joined failures. A service registered under several
 // keys is closed and checked once. [FinalClose] makes Close final.
 //
 // # Concurrency

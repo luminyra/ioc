@@ -179,3 +179,35 @@ func TestCycleAcrossGoroutinesOfOneProvider(t *testing.T) {
 		t.Fatal("a cycle across goroutines of one provider deadlocked")
 	}
 }
+
+func TestReentrantResolutionOnAProviderGoroutine(t *testing.T) {
+	// A goroutine of b's provider resolves a, which is being built further up
+	// the chain. The goroutine waits for nothing: the frame chain of the
+	// Container it uses already shows that a cannot finish first.
+	c := New()
+	a, b := Key[int]("a"), Key[int]("b")
+	a.Provide(c, b.Resolve)
+	resolveInParallel(c, b, a)
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.Resolve(c)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrCycle) || !strings.Contains(err.Error(), "a -> b -> a") {
+			t.Fatalf("resolving a: %v, want ErrCycle naming a -> b -> a", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a re-entrant resolution on a provider goroutine deadlocked")
+	}
+}
+
+func TestSelfCycleNamesTheService(t *testing.T) {
+	c := New()
+	a := Key[int]("a")
+	a.Provide(c, a.Resolve)
+	if _, err := a.Resolve(c); !errors.Is(err, ErrCycle) || err.Error() != "ioc: dependency cycle: a -> a" {
+		t.Fatalf("resolving a: %v", err)
+	}
+}

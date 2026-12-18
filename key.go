@@ -82,7 +82,7 @@ func (k Key[T]) Provide(c *Container, build func(*Container) (T, error)) {
 }
 
 // Supply registers value as the already built service under k. The value
-// stays the caller's: Close does not close it, although Check and Probe
+// stays the caller's: Close does not close it, although Check
 // still check it. Use Adopt to hand it to the Container. Supply panics when
 // k is already registered.
 func (k Key[T]) Supply(c *Container, value T) {

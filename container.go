@@ -35,7 +35,7 @@ var (
 )
 
 // Checker is implemented by services that report their health on
-// [Container.Check].
+// [Container.Check]. A Container is itself a Checker.
 type Checker interface {
 	Check(ctx context.Context) error
 }
@@ -53,13 +53,13 @@ type shutdowner interface {
 
 // Container holds services and builds them lazily. Create it with New. A
 // provider receives a *Container to resolve its own dependencies; that value
-// tracks the resolution path for cycle detection. The provider may use it
-// from several goroutines, for example to resolve independent dependencies
-// in parallel, but every such use must end before the provider returns.
+// carries the chain of builds it runs in, which is how cycles are detected.
+// The provider may use it from several goroutines, for example to resolve
+// independent dependencies in parallel, but every such use must end before
+// the provider returns.
 type Container struct {
 	reg   *registry
-	path  []*service // services being built on this resolution chain
-	frame *frame     // the service this Container's provider builds, nil at the root
+	frame *frame // the build this Container's provider runs, nil at the root
 }
 
 // id identifies a registration: a default key by its type, so that types of
@@ -75,6 +75,7 @@ type registry struct {
 	byType map[reflect.Type]*service // default keys
 	byName map[string]*service       // named keys
 	labels map[string]int            // registrations by plain label, to tell equal labels apart
+	active map[uint64]*frame         // the innermost build running on each goroutine, see adopt
 	order  []*service                // services in build completion order
 	final  bool                      // Close ends the Container, see FinalClose
 	closed bool
@@ -90,14 +91,39 @@ type service struct {
 }
 
 // frame is one service being built: its provider and the goroutines that
-// provider resolves with. A frame cannot finish before its descendants,
-// which build the services it resolves, so a wait by any of them is a wait
-// of the frame too. The registry uses these waits to refuse a wait that
-// would close a cycle.
+// provider resolves with. Its parent is the build that resolves the service,
+// so the frames from the root to a frame form its resolution chain. A frame
+// cannot finish before its descendants, which build the services it
+// resolves, so a wait by any of them is a wait of the frame too. The
+// registry uses these waits to refuse a wait that would close a cycle.
 type frame struct {
 	parent *frame
-	goid   uint64           // the goroutine that runs the provider
+	svc    *service         // the service being built; parent and svc never change
 	waits  map[*service]int // services waited for in this frame or below it, protected by registry.mu
+	goid   uint64           // the goroutine that runs the provider, see adopt
+	outer  *frame           // the build this one interrupted on that goroutine, or nil
+}
+
+// builds reports whether f or one of its ancestors builds s, so that
+// resolving s from f would wait for f itself. f may be nil.
+func (f *frame) builds(s *service) bool {
+	for ; f != nil; f = f.parent {
+		if f.svc == s {
+			return true
+		}
+	}
+	return false
+}
+
+// path returns the services built by the chain of frames ending at f, from
+// the root. f may be nil.
+func (f *frame) path() []*service {
+	var path []*service
+	for ; f != nil; f = f.parent {
+		path = append(path, f.svc)
+	}
+	slices.Reverse(path)
+	return path
 }
 
 // contains reports whether f is d or one of its ancestors, so that d cannot
@@ -128,6 +154,7 @@ func New(options ...Option) *Container {
 		byType: make(map[reflect.Type]*service),
 		byName: make(map[string]*service),
 		labels: make(map[string]int),
+		active: make(map[uint64]*frame),
 	}}
 	for _, option := range options {
 		option(c)
@@ -224,12 +251,12 @@ func (r *registry) labelOf(k id) string {
 // wait records that frame f is about to wait for the lock of s. If the build
 // holding s needs, directly or through the builds it waits for, a frame that
 // cannot finish before f, the builds would wait for each other forever; wait
-// reports that cycle as ErrCycle instead. path is the resolution path of f.
-func (r *registry) wait(f *frame, s *service, path []*service) error {
+// reports that cycle as ErrCycle instead.
+func (r *registry) wait(f *frame, s *service) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if route, ok := r.cycle(f, s, make(map[*service]bool)); ok {
-		return fmt.Errorf("%w: %s", ErrCycle, r.route(path, []*service{s}, route))
+		return fmt.Errorf("%w: %s", ErrCycle, r.route(f.path(), []*service{s}, route))
 	}
 	for a := f; a != nil; a = a.parent {
 		if a.waits == nil {
@@ -278,23 +305,57 @@ func (r *registry) unwait(f *frame, s *service) {
 func (r *registry) claim(s *service, parent *frame, g uint64) *frame {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s.owner = &frame{parent: parent, goid: g}
-	return s.owner
+	f := &frame{parent: parent, svc: s, goid: g, outer: r.active[g]}
+	r.active[g] = f
+	s.owner = f
+	return f
 }
 
-// builtBy reports whether goroutine g is building s. Such a build is further
-// up g's own stack, since a build ends on the goroutine that claimed it.
-func (r *registry) builtBy(s *service, g uint64) bool {
+// release records that s, built by f, is no longer being built. A build
+// ends on the goroutine that claimed it, so f is that goroutine's innermost
+// build.
+func (r *registry) release(s *service, f *frame) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return s.owner != nil && s.owner.goid == g
+	s.owner = nil
+	if f.outer != nil {
+		r.active[f.goid] = f.outer
+	} else {
+		delete(r.active, f.goid)
+	}
 }
 
-// release records that s is no longer being built.
-func (r *registry) release(s *service) {
+// adopt returns the innermost build running on the calling goroutine, or
+// nil. A resolution through a root Container carries no frame, but when a
+// provider resolves with a root Container it captured instead of the one it
+// received, the resolution still runs inside that provider's build: adopt
+// finds the build, so that the resolution joins its chain and a cycle
+// through it fails with ErrCycle instead of deadlocking. Nothing else ties
+// such a resolution to the build, so this one path needs the goroutine's
+// identity, which Go offers only through goid. Resolutions with the
+// Container a provider received never need it.
+func (r *registry) adopt() *frame {
 	r.mu.Lock()
-	s.owner = nil
+	idle := len(r.active) == 0
 	r.mu.Unlock()
+	if idle {
+		return nil
+	}
+	g := goid()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.active[g]
+}
+
+// goid returns the ID of the calling goroutine, read from the header of its
+// stack trace, "goroutine 18 [running]:". Only adopt and the bookkeeping it
+// reads use it.
+func goid() uint64 {
+	var buf [64]byte
+	header := bytes.TrimPrefix(buf[:runtime.Stack(buf[:], false)], []byte("goroutine "))
+	id, _, _ := bytes.Cut(header, []byte(" "))
+	n, _ := strconv.ParseUint(string(id), 10, 64)
+	return n
 }
 
 // get returns the service under k or nil. r.mu must be held.
@@ -324,20 +385,38 @@ func (c *Container) resolve(k id) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if slices.Contains(c.path, s) {
-		return nil, fmt.Errorf("%w: %s", ErrCycle, c.reg.routeOf(c.path, []*service{s}))
+	// A service that this chain is building cannot be waited for: its
+	// build is further up the chain and ends only after this resolution.
+	if c.frame.builds(s) {
+		return nil, fmt.Errorf("%w: %s", ErrCycle, c.reg.routeOf(c.frame.path(), []*service{s}))
 	}
 
-	if err := c.lock(s); err != nil {
-		return nil, err
+	// f is the build this resolution runs in: c's, or for a root Container
+	// used inside a provider, the build adopt finds, looked up only when
+	// the resolution has to wait or build.
+	f, adopted := c.frame, c.frame != nil
+	if !s.mu.TryLock() {
+		if !adopted {
+			f, adopted = c.reg.adopt(), true
+			if f.builds(s) {
+				return nil, fmt.Errorf("%w: %s: %q is resolved again while it is being built; resolve dependencies with the Container the provider receives",
+					ErrCycle, c.reg.routeOf(f.path(), []*service{s}), c.reg.labelOf(s.id))
+			}
+		}
+		if err := c.lock(f, s); err != nil {
+			return nil, err
+		}
 	}
 	defer s.mu.Unlock()
 	if value, ok := s.value.Get(); ok {
 		return value, nil
 	}
-	f := c.reg.claim(s, c.frame, goid())
-	defer c.reg.release(s) // before the deferred unlock, so waiters never see a stale owner
-	v, err := build(s, &Container{reg: c.reg, path: append(slices.Clip(c.path), s), frame: f})
+	if !adopted {
+		f = c.reg.adopt()
+	}
+	child := c.reg.claim(s, f, goid())
+	defer c.reg.release(s, child) // before the deferred unlock, so waiters never see a stale owner
+	v, err := build(s, &Container{reg: c.reg, frame: child})
 	if err != nil {
 		if !errors.Is(err, ErrCycle) && !errors.Is(err, ErrClosed) {
 			err = fmt.Errorf("ioc: build %q: %w", c.reg.labelOf(s.id), err)
@@ -347,33 +426,21 @@ func (c *Container) resolve(k id) (any, error) {
 	return c.reg.record(s, v)
 }
 
-// lock locks s for checking or building it, or reports the cycle that
-// waiting for it would close.
-func (c *Container) lock(s *service) error {
-	// The lock is free unless another build is checking or building s, so
-	// resolving a built service never touches the waits between builds. A
-	// root Resolve holds nothing that others could wait for, so its waits
-	// can never close a cycle and are not recorded.
-	//
-	// A provider that resolves with a Container other than the one it
-	// received, such as a root Container it captured, starts a chain that
-	// knows nothing of the builds it runs in. If such a chain needs a
-	// service that its own goroutine is building, waiting would never end.
-	if s.mu.TryLock() {
-		return nil
-	}
-	if c.reg.builtBy(s, goid()) {
-		return fmt.Errorf("%w: %s: %q is resolved again while it is being built; resolve dependencies with the Container the provider receives",
-			ErrCycle, c.reg.routeOf(c.path, []*service{s}), c.reg.labelOf(s.id))
-	}
-	if c.frame != nil {
-		if err := c.reg.wait(c.frame, s, c.path); err != nil {
+// lock waits for the lock of s, which another build is checking or
+// building, on behalf of build f, or reports the cycle that waiting would
+// close. The lock is free unless another build holds it, so resolving a
+// built service never gets here. A resolution outside every build, f nil,
+// holds nothing that others could wait for, so its waits can never close a
+// cycle and are not recorded.
+func (c *Container) lock(f *frame, s *service) error {
+	if f != nil {
+		if err := c.reg.wait(f, s); err != nil {
 			return err
 		}
 	}
 	s.mu.Lock()
-	if c.frame != nil {
-		c.reg.unwait(c.frame, s)
+	if f != nil {
+		c.reg.unwait(f, s)
 	}
 	return nil
 }
@@ -400,17 +467,6 @@ func (r *registry) routeOf(chain ...[]*service) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.route(chain...)
-}
-
-// goid returns the ID of the calling goroutine, read from the header of its
-// stack trace, "goroutine 18 [running]:". The ID serves only to recognize a
-// goroutine that waits for a build it runs itself.
-func goid() uint64 {
-	var buf [64]byte
-	header := bytes.TrimPrefix(buf[:runtime.Stack(buf[:], false)], []byte("goroutine "))
-	id, _, _ := bytes.Cut(header, []byte(" "))
-	n, _ := strconv.ParseUint(string(id), 10, 64)
-	return n
 }
 
 // needFailure is the panic value with which Need ends a provider. It holds
@@ -469,32 +525,19 @@ func (c *Container) Built() []string {
 	return coll.Map(c.reg.order, func(s *service) string { return c.reg.label(s.id) })
 }
 
-// Check calls Check on every built service that implements Checker, one
-// after another, and returns the results by service name. A service built
-// under several keys, such as a pool also provided as an interface, is
-// checked once, under the key it was first built for. A panicking Check is
-// reported as that service's error. Use Probe to run the checks
-// concurrently and get one error.
-func (c *Container) Check(ctx context.Context) map[string]error {
-	result := make(map[string]error)
-	for _, svc := range c.builtServices() {
-		if checker, ok := svc.value.(Checker); ok {
-			result[svc.name] = protect(func() error { return checker.Check(ctx) })
-		}
-	}
-	return result
-}
-
-// Probe calls Check on every built service that implements Checker,
-// concurrently, and joins the failures, each wrapped with the service name
-// as in "ioc: check \"*sql.DB\": ...". It returns nil when every check
-// passes, so it fits a readiness check such as srv's App.Check:
+// Check calls Check on every built service that implements Checker,
+// concurrently, waits for all of them, and joins the failures, each wrapped
+// with the service name as in "ioc: check \"*sql.DB\": ...". It returns nil
+// when every check passes, so a Container is itself a Checker and fits a
+// readiness check such as srv's App.Check:
 //
-//	app.Check("ioc", c.Probe)
+//	app.Check("ioc", c.Check)
 //
-// Like Check, Probe checks a service built under several keys once and
-// reports a panicking Check as an error.
-func (c *Container) Probe(ctx context.Context) error {
+// A service built under several keys, such as a pool also provided as an
+// interface, is checked once, under the key it was first built for. A
+// panicking Check is reported as that service's error. Use [errors.Is] or
+// [errors.As] on the result to look for a particular failure.
+func (c *Container) Check(ctx context.Context) error {
 	services := slices.DeleteFunc(c.builtServices(), func(svc builtService) bool {
 		_, ok := svc.value.(Checker)
 		return !ok

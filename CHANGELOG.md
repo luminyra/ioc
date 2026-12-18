@@ -6,6 +6,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `Container.Check` returns one `error` instead of a `map[string]error`: it runs the checks concurrently and joins the failures, each wrapped as `ioc: check "<name>": ...`, and returns `nil` when every check passes. A `Container` is therefore itself a `Checker`. Use `errors.Is` or `errors.As` on the result to find a particular failure.
+- Cycle detection follows the chain of builds carried by the `Container` a provider receives, without reading goroutine IDs. Only a resolution through a root `Container` that has to wait or build looks up the build running on its goroutine, so that a cycle through a captured root `Container` still returns `ErrCycle`. Such a resolution now also joins that build's chain, so its waits take part in the cross-goroutine cycle check, and the error names the whole route, such as `a -> b -> a`.
+
+### Removed
+
+- **Breaking:** `Container.Probe`. Use `Container.Check`, which now has the same behavior, as in `app.Check("ioc", c.Check)`.
+
 ## [0.2.0] - 2026-12-14
 
 Released as `v0.2.0`.

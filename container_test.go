@@ -108,8 +108,8 @@ func TestCloseReverseOrderAndReset(t *testing.T) {
 	c.MustResolve[*server]()
 	first := c.MustResolve[*repo]()
 
-	if health := c.Check(t.Context()); len(health) != 1 || health["*ioc.db"] != nil {
-		t.Fatalf("Check = %v", health)
+	if err := c.Check(t.Context()); err != nil {
+		t.Fatalf("Check = %v", err)
 	}
 	err := c.Close(t.Context())
 	if !slices.Equal(log, []string{"server", "repo", "db"}) {
