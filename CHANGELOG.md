@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-18
+
+Released as `v0.3.0`.
+
 ### Changed
 
 - **Breaking:** `Container.Check` returns one `error` instead of a `map[string]error`: it runs the checks concurrently and joins the failures, each wrapped as `ioc: check "<name>": ...`, and returns `nil` when every check passes. A `Container` is therefore itself a `Checker`. Use `errors.Is` or `errors.As` on the result to find a particular failure.
