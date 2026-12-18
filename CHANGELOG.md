@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-18
+
+Released as `v0.3.1`.
+
 ### Changed
 
 - A panicking `Close` or `Check` is now reported as a `*conc.Panic` from `github.com/luminyra/conc` v0.5.0, which keeps the panic value and stack and unwraps a panicked error. Its text changes from `panic: <value>` to `conc: task panicked: <value>`, as in `ioc: close "db": conc: task panicked: boom`. Use `errors.AsType[*conc.Panic]` or `errors.As` to recognize it.
