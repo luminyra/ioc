@@ -78,6 +78,7 @@ type registry struct {
 	active map[uint64]*frame         // the innermost build running on each goroutine, see adopt
 	order  []*service                // services in build completion order
 	final  bool                      // Close ends the Container, see FinalClose
+	late   func(error)               // receives late close errors, see LateCloseErrors
 	closed bool
 }
 
@@ -146,6 +147,16 @@ type Option func(*Container)
 // Close, building its services anew.
 func FinalClose() Option {
 	return func(c *Container) { c.reg.final = true }
+}
+
+// LateCloseErrors sets report to receive the error of closing a service
+// that a final Close (see [FinalClose]) could not wait for: one whose build
+// was still running when Close began and is closed as soon as it finishes.
+// No Close call can return that error, so by default it is dropped. report
+// runs on the goroutine that closes the service, and a panic while closing
+// reaches it as an error.
+func LateCloseErrors(report func(error)) Option {
+	return func(c *Container) { c.reg.late = report }
 }
 
 // New returns an empty Container.
@@ -453,7 +464,13 @@ func (r *registry) record(s *service, v any) (any, error) {
 		// Close has already taken the services to close: nobody would
 		// close this one.
 		if s.owned {
-			go conc.Protect(func() error { return closeService(context.Background(), v) })
+			label, report := r.label(s.id), r.late
+			go func() {
+				err := conc.Protect(func() error { return closeService(context.Background(), v) })
+				if err != nil && report != nil {
+					report(fmt.Errorf("ioc: close %q: %w", label, err))
+				}
+			}()
 		}
 		return nil, ErrClosed
 	}

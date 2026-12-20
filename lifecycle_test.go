@@ -416,3 +416,36 @@ func TestFinalCloseDuringBuild(t *testing.T) {
 		t.Fatal("the service built after Close was not closed")
 	}
 }
+
+func TestLateCloseErrors(t *testing.T) {
+	reported := make(chan error, 1)
+	c := New(FinalClose(), LateCloseErrors(func(err error) { reported <- err }))
+	building, release := make(chan struct{}), make(chan struct{})
+	boom := errors.New("boom")
+	c.Provide(func(*Container) (io.Closer, error) {
+		close(building)
+		<-release
+		return closeFunc(func() error { return boom }), nil
+	})
+	resolved := make(chan error, 1)
+	go func() {
+		_, err := c.Resolve[io.Closer]()
+		resolved <- err
+	}()
+	<-building
+	if err := c.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-resolved; !errors.Is(err, ErrClosed) {
+		t.Fatalf("Resolve finishing after Close = %v", err)
+	}
+	select {
+	case err := <-reported:
+		if !errors.Is(err, boom) || !strings.Contains(err.Error(), "ioc: close") {
+			t.Fatalf("late close error = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the late close error was not reported")
+	}
+}

@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
+Released as `v0.4.0`.
+
+### Added
+
+- `LateCloseErrors` option: receives the error of closing a service whose build finished after a final `Close`, which was previously dropped without a trace.
+
 ## [0.3.1] - 2026-12-18
 
 Released as `v0.3.1`.
