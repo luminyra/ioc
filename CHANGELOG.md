@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-23
+
+Released as `v0.4.1`.
+
 ### Fixed
 
 - Resolving a value registered with `Adopt` after `Close` fails with `ErrClosed`. Before, the container returned the closed value, and the next `Close` closed it again. Supplied values are still returned and provided services are still built again.
