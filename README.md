@@ -117,7 +117,7 @@ c.Provide(newDB)         // func(*ioc.Container) (*DB, error), built on first Re
 c.Provide(newHTTPServer) // dependencies are resolved inside the provider
 ```
 
-Whoever creates a value closes it. The container closes what its providers build and what you `Adopt`; a value you `Supply` stays yours, so close it yourself, after the container. `Check` checks supplied values all the same.
+Whoever creates a value closes it. The container closes what its providers build and what you `Adopt`; a value you `Supply` stays yours, so close it yourself, after the container. An adopted value cannot be built again, so once `Close` has closed it, resolving it fails with `ioc.ErrClosed`. `Check` checks supplied values all the same.
 
 Registering the same type twice panics, because it is always a wiring mistake.
 
@@ -179,7 +179,7 @@ if err := c.Close(ctx); err != nil {
 }
 ```
 
-A service is closed if it has `Close(ctx) error` (`ioc.Closer`), `Shutdown(ctx) error` like `*http.Server`, or `Close() error` (`io.Closer`). After `Close`, services are rebuilt on the next `Resolve`. Create the container with `ioc.New(ioc.FinalClose())` to make `Close` final instead: every later resolution fails with `ioc.ErrClosed`, so a request handler still running after shutdown cannot open a pool nobody will close. A build that was still running when that `Close` began is closed as soon as it finishes; pass `ioc.LateCloseErrors(func(error))` to receive the error of that close, which no `Close` call can return.
+A service is closed if it has `Close(ctx) error` (`ioc.Closer`), `Shutdown(ctx) error` like `*http.Server`, or `Close() error` (`io.Closer`). After `Close`, services are rebuilt on the next `Resolve`, except the ones you adopted, which stay closed. Create the container with `ioc.New(ioc.FinalClose())` to make `Close` final instead: every later resolution fails with `ioc.ErrClosed`, so a request handler still running after shutdown cannot open a pool nobody will close. A build that was still running when that `Close` began is closed as soon as it finishes; pass `ioc.LateCloseErrors(func(error))` to receive the error of that close, which no `Close` call can return.
 
 A service registered under several keys, such as a pool that is also provided as the interface its users resolve, is closed once, in the place of its first build, and not at all if it was supplied. A panicking close is reported as that service's error, a `*conc.Panic` with the panic value and stack, and the others are still closed. `Close` waits for each service until `ctx` ends; after that it reports `context.Cause(ctx)`, such as `context.DeadlineExceeded`, for every service that has not finished closing, still asks the remaining ones to close, and returns without waiting for them.
 

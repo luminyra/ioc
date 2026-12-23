@@ -43,7 +43,14 @@ func supply[T any](c *Container, k id, value T, owned bool) {
 	s := &service{
 		id:    k,
 		owned: owned,
-		build: func(*Container) (any, error) { return value, nil },
+		// Close has reset the service by the time this runs. A supplied
+		// value is still good; an adopted one has been closed.
+		build: func(*Container) (any, error) {
+			if owned {
+				return nil, fmt.Errorf("%w: %q was adopted and is closed", ErrClosed, k.plain())
+			}
+			return value, nil
+		},
 		value: fp.Some[any](value),
 	}
 	c.reg.add(s)
@@ -83,15 +90,16 @@ func (k Key[T]) Provide(c *Container, build func(*Container) (T, error)) {
 
 // Supply registers value as the already built service under k. The value
 // stays the caller's: Close does not close it, although Check
-// still check it. Use Adopt to hand it to the Container. Supply panics when
+// still checks it. Use Adopt to hand it to the Container. Supply panics when
 // k is already registered.
 func (k Key[T]) Supply(c *Container, value T) {
 	supply(c, k.id(), value, false)
 }
 
 // Adopt registers value as the already built service under k and hands it
-// to the Container, which closes it on Close like a service it built. Adopt
-// panics when k is already registered.
+// to the Container, which closes it on Close like a service it built. The
+// Container cannot build it again, so resolving it after Close fails with
+// ErrClosed. Adopt panics when k is already registered.
 func (k Key[T]) Adopt(c *Container, value T) {
 	supply(c, k.id(), value, true)
 }

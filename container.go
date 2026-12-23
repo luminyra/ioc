@@ -30,7 +30,8 @@ var (
 	ErrTypeMismatch = errors.New("ioc: type mismatch")
 
 	// ErrClosed reports a resolution after Close on a Container created
-	// with FinalClose.
+	// with FinalClose, or of a value handed over with Adopt that Close has
+	// closed.
 	ErrClosed = errors.New("ioc: container closed")
 )
 
@@ -577,8 +578,8 @@ func (c *Container) Check(ctx context.Context) error {
 // providers and the values handed over with Adopt, but not the values
 // registered with Supply, which stay with the caller who created them. Every
 // service is then reset, so a later Resolve builds it again, unless the
-// Container was created with FinalClose. Errors are joined and wrapped with
-// the service name. Close makes a Container itself a Closer.
+// Container was created with FinalClose or the service was adopted: both
+// fail with ErrClosed. Errors are joined and wrapped with the service name. Close makes a Container itself a Closer.
 //
 // A service registered under several keys, such as a pool also provided as
 // an interface, is closed once, in the place of its first build, and not at
@@ -587,8 +588,12 @@ func (c *Container) Check(ctx context.Context) error {
 // closed. Close waits for each service until ctx ends. Once it has ended,
 // Close no longer waits: it reports context.Cause(ctx), which is ctx.Err()
 // unless ctx was canceled with a cause, for each service that has not
-// finished closing, still asks the remaining services to close, and returns, leaving
-// the unfinished closes running.
+// finished closing, still asks the remaining services to close, and returns,
+// leaving the unfinished closes running.
+//
+// Each service belongs to the Close call that found it built. A Close called
+// while another is running has nothing left to close and returns at once,
+// without waiting for the first.
 func (c *Container) Close(ctx context.Context) error {
 	c.reg.mu.Lock()
 	order := c.reg.order

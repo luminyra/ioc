@@ -449,3 +449,44 @@ func TestLateCloseErrors(t *testing.T) {
 		t.Fatal("the late close error was not reported")
 	}
 }
+
+// The container cannot rebuild a value it was handed, so once Close has closed
+// it, it must not be handed out again or closed a second time.
+func TestAdoptedServiceIsGoneAfterClose(t *testing.T) {
+	var log []string
+	c := New()
+	c.Adopt(&cache{log: &log})
+	c.Supply(&config{})
+	builds := 0
+	c.Provide(func(c *Container) (*pool, error) {
+		builds++
+		return &pool{log: &log}, nil
+	})
+	type user struct{}
+	c.Provide(func(c *Container) (*user, error) {
+		c.Need[*cache]()
+		return &user{}, nil
+	})
+	c.MustResolve[*pool]()
+	if err := c.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := c.Resolve[*cache](); !errors.Is(err, ErrClosed) || v != nil {
+		t.Errorf("Resolve of a closed adopted value = %v, %v, want ErrClosed", v, err)
+	}
+	if _, err := c.Resolve[*user](); !errors.Is(err, ErrClosed) {
+		t.Errorf("Resolve of a service that needs it = %v, want ErrClosed", err)
+	}
+	if _, err := c.Resolve[*config](); err != nil {
+		t.Errorf("Resolve of a supplied value = %v", err)
+	}
+	if _, err := c.Resolve[*pool](); err != nil || builds != 2 {
+		t.Errorf("Resolve of a provided service = %v after %d builds, want a second build", err, builds)
+	}
+	if err := c.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"pool", "cache", "pool"}; !slices.Equal(log, want) {
+		t.Errorf("closed %v, want %v", log, want)
+	}
+}
