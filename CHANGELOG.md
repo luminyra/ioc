@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-29
+
+Released as `v0.4.2`.
+
+### Dependencies
+
+- [`ioc`](https://github.com/luminyra/ioc/compare/v0.4.1...v0.4.2) updates its Go module dependencies, including `conc v0.6.0`.
+
 ## [0.4.1] - 2026-12-23
 
 Released as `v0.4.1`.
